@@ -5,7 +5,7 @@ ifname=$1               # 逻辑网口名, 如sim1 wan1
 SIM_ICCID=""            # SIM卡的ICCID
 SIM_IMSI=""             # SIM卡的IMSI
 SIM_STATUS=""           # SIM卡状态的字符串描述
-SIM_C5GREG=""           # 5G Core 注册状态，即终端在 5G 核心网 的注册状态
+SIM_C5GREG=""           # 5G Core 注册状态,即终端在 5G 核心网 的注册状态
 SIM_CREG=""             # EPS域注册状态,即LTE注册状态
 SIM_PLMN=""             # 运营商信息
 SIM_FREQ=""             # LTE/NR工作频率查询,当前小区的频率信息
@@ -75,7 +75,7 @@ _save "PID" "${PID}"
 errMsg=""
 function CNE_ERROR_MSG
 {
-    # 从AT指令返回值中提取CME ERROR码，如 "+CME ERROR: 4"
+    # 从AT指令返回值中提取CME ERROR码,如 "+CME ERROR: 4"
     local code=$(echo "$1" | sed -n 's/.*+CME ERROR: *\([0-9]\+\).*/\1/p')
     [ -z "$code" ] && return
 
@@ -229,8 +229,8 @@ function CNE_ERROR_MSG
 }
 
 # 将所有执行的AT指令保存到 /tmp/tracker-sim/<ifname>/at_log.jsonl
-# 每条 AT 指令及其完整响应保存为一条 JSONL 记录，并带有单调递增 seq
-# 采用双文件轮转，避免因 truncate 导致前端增量读取时丢失日志
+# 每条 AT 指令及其完整响应保存为一条 JSONL 记录,并带有单调递增 seq
+# 采用双文件轮转,避免因 truncate 导致前端增量读取时丢失日志
 function _next_at_log_seq()
 {
     local log_dir="/tmp/tracker-sim/${ifname}"
@@ -295,11 +295,120 @@ function at_log()
     [ -n "$entry_json" ] && echo "$entry_json" >> "$log_file"
 }
 
-# 执行AT指令，结果存入_AT_RES全局变量，成功返回0，失败返回1
+# AT指令功能描述: 仅用于日志展示, 不影响指令执行
+function at_cmd_desc()
+{
+    local cmd="$1"
+    local rest="" band="" acq="" auth="" auth_name="" apn=""
+
+    case "${cmd}" in
+        "AT") echo "测试模组AT口是否响应" ;;
+        "ATE1") echo "打开串口回显" ;;
+        "ATI") echo "读取模组型号" ;;
+        "AT+CGSN") echo "读取模组IMEI/SN" ;;
+        "AT^CURC=0") echo "关闭模组主动上报(URC)" ;;
+        "AT^CURC=1") echo "打开模组主动上报(URC)" ;;
+        "AT^SIMSQ?") echo "查 SIM卡状态(是否在位/就绪)" ;;
+        "AT^ICCID?") echo "读取SIM 卡ICCID" ;;
+        "AT+CIMI") echo "读取IMSI" ;;
+        "AT+CGPADDR=1") echo "查询PDP承载1的IP 地址" ;;
+        "AT+CGPADDR") echo "查询所有PDP承载的IP地址" ;;
+        "AT+CGACT?") echo "查询PDP承载激活状态" ;;
+        "AT+CGATT?") echo "查询是否已附着网络" ;;
+        "AT+CGDCONT?") echo "查询PDP上下文(APN)配置" ;;
+        "AT+C5GREG?") echo "查询5G网络注册状态" ;;
+        "AT+CEREG?") echo "查询4G/LTE网络注册状态" ;;
+        "AT+CGREG?") echo "查询分组域网络注册状态" ;;
+        "AT^HCSQ?") echo "查询信号质量(RSRP/SINR 等)" ;;
+        "AT^HFREQINFO?") echo "查询当前频点、带宽和频段" ;;
+        "AT^MONSC") echo "查询当前服务小区信息" ;;
+        "AT^MONNC") echo "查询相邻小区信息" ;;
+        "AT^EONS=1") echo "开启运营商名称上报" ;;
+        "AT^EONS=0") echo "关闭运营商名称上报" ;;
+        "AT^SETE5STICK?") echo "查询模组拨号方式是E5模式还是stick模式" ;;
+        "AT^SETE5STICK=0") echo "关闭E5路由模式(普通stick模式)" ;;
+        "AT^SETE5STICK=1") echo "开启E5路由模式" ;;
+        "AT^IPFILTERSWITCH?") echo "查询IP过滤开关状态" ;;
+        "AT^IPFILTERSWITCH=0") echo "关闭IP过滤" ;;
+        "AT^IPFILTERSWITCH=1") echo "开启IP过滤" ;;
+        "AT^TDCFG?") echo "查询E5的USB/网口工作模式与网段配置" ;;
+        AT^TDCFG=*) echo "配置E5的 USB/网口工作模式" ;;
+        "AT^SETNETNUM?") echo "查询模组网口数量" ;;
+        AT^SETNETNUM=*) echo "设置模组网口数量" ;;
+        "AT^SETMODE?") echo "查询模组工作模式" ;;
+        AT^SETMODE=*) echo "设置模组工作模式" ;;
+        "AT^TDSIMHP?") echo "查询SIM热插拔检测状态" ;;
+        AT^TDSIMHP=*) echo "设置SIM热插拔检测" ;;
+        AT^TDPMCFG=*) echo "配置低功耗/唤醒参数" ;;
+        "AT^SETAUTODIAL?") echo "查询自动拨号开关及APN/鉴权配置" ;;
+        "AT^SETAUTODIAL=0") echo "关闭自动拨号" ;;
+        AT^SETAUTODIAL=1,*)
+            rest="${cmd#AT^SETAUTODIAL=}"
+            apn=$(echo "${rest}" | cut -d',' -f4 | tr -d '"')
+            auth=$(echo "${rest}" | cut -d',' -f7 | tr -d '"')
+            case "${auth}" in
+                1) auth_name="PAP" ;;
+                2) auth_name="CHAP" ;;
+                *) auth_name="无" ;;
+            esac
+            echo "开启自动拨号(APN=${apn:-空},鉴权=${auth_name})"
+            ;;
+        "AT^SYSCFGEX?") echo "查询当前网络制式(LTE/SA/NSA/AUTO)" ;;
+        AT^SYSCFGEX=*)
+            acq=$(echo "${cmd}" | sed -n 's/.*SYSCFGEX="\([0-9A-Fa-f]*\)".*/\1/p')
+            case "${acq}" in
+                03) echo "设置网络制式:仅 LTE" ;;
+                08) echo "设置网络制式:仅 5G SA" ;;
+                0803) echo "设置网络制式: 5G+4G(NSA/AUTO,具体由 C5GOPTION 决定)" ;;
+                *) echo "设置网络制式(acqorder=${acq:-未知})" ;;
+            esac
+            ;;
+        "AT^C5GOPTION?") echo "查询 5G SA/NSA 选项" ;;
+        "AT^C5GOPTION=1,1,1") echo "设置 5G 选项:AUTO(SA+NSA)" ;;
+        "AT^C5GOPTION=1,0,1") echo "设置 5G 选项:仅 SA" ;;
+        "AT^C5GOPTION=0,1,0") echo "设置 5G 选项:仅 NSA" ;;
+        AT^C5GOPTION=*) echo "设置 5G SA/NSA 选项" ;;
+        "AT^NRFREQLOCK?") echo "查询 5G 锁频/锁小区配置" ;;
+        "AT^NRFREQLOCK=0") echo "解锁 5G 频段/小区" ;;
+        AT^NRFREQLOCK=3,*)
+            band=$(echo "${cmd#AT^NRFREQLOCK=}" | cut -d',' -f4 | tr -d '"')
+            echo "锁定 5G 频段 n${band}"
+            ;;
+        AT^NRFREQLOCK=1,*) echo "锁定 5G 频段+频点" ;;
+        AT^NRFREQLOCK=2,*) echo "锁定 5G 小区(PCI)" ;;
+        AT^NRFREQLOCK=*) echo "设置 5G 锁频/锁小区" ;;
+        "AT^LTEFREQLOCK?") echo "查询 LTE 锁频/锁小区配置" ;;
+        "AT^LTEFREQLOCK=0") echo "解锁 LTE 频段/小区" ;;
+        AT^LTEFREQLOCK=3,*)
+            band=$(echo "${cmd#AT^LTEFREQLOCK=}" | cut -d',' -f4 | tr -d '"')
+            echo "锁定 LTE 频段 B${band}"
+            ;;
+        AT^LTEFREQLOCK=1,*) echo "锁定 LTE 频段+频点" ;;
+        AT^LTEFREQLOCK=2,*) echo "锁定 LTE 小区(PCI)" ;;
+        AT^LTEFREQLOCK=*) echo "设置 LTE 锁频/锁小区" ;;
+        "AT^AUTHDATA?") echo "查询鉴权参数(用户名/密码/PAP/CHAP)" ;;
+        AT^AUTHDATA=*) echo "设置鉴权参数(用户名/密码/PAP/CHAP)" ;;
+        AT+CGDCONT=*) echo "设置 PDP 上下文(APN)" ;;
+        AT^NDISDUP=1,*) echo "发起 NDIS 主机拨号" ;;
+        "AT^NDISDUP=8") echo "停止 NDIS 拨号" ;;
+        AT^NDISDUP=*) echo "设置 NDIS 拨号" ;;
+        "AT^RESET") echo "软重启模组" ;;
+        "AT+CFUN=0") echo "进入飞行模式(关闭射频)" ;;
+        "AT+CFUN=1") echo "退出飞行模式(开启射频)" ;;
+        *) echo "" ;;
+    esac
+}
+
+# 执行AT指令,结果存入_AT_RES全局变量,成功返回0,失败返回1
 function _exec_at
 {
     local ATCMD=$1
     local ttyUSB=$2
+    local desc=""
+
+    # 先输出指令功能, 方便运维理解; 描述失败不影响指令执行
+    desc=$(at_cmd_desc "${ATCMD}" 2>/dev/null) || desc=""
+    [ -n "${desc}" ] && _log "[功能] ${desc}"
 
     _log "${ATCMD}"
     # logger -t "NCM" "ifname:${ifname} ${ATCMD} ${ttyUSB}"
@@ -800,7 +909,7 @@ function atcmd_get_nr_lock()
     local operatetype="" forbidFlag="" num=""
     local band="" arfcn="" scstype="" pci=""
 
-    # 用 awk 逐行解析，每行按逗号分隔
+    # 用 awk 逐行解析,每行按逗号分隔
     eval $(echo "$_AT_RES" | tr -d '"' | awk '
         BEGIN { op=""; forbid=""; n=0; pc=0; split("", bands); split("", arfcns); split("", scs); split("", pcis) }
         /^\^NRFREQLOCK:/ {
@@ -812,13 +921,13 @@ function atcmd_get_nr_lock()
         /^AT/ { next }
         {
             split($1, a, ",")
-            # forbidFlag,num 行：逗号分隔为2段且 forbid 尚未赋值
+            # forbidFlag,num 行:逗号分隔为2段且 forbid 尚未赋值
             if (forbid == "" && length(a[2]) > 0 && length(a[3]) == 0) {
                 forbid = a[1]
                 n = a[2]
                 next
             }
-            # 锁条目行：band,arfcn,scstype,pci
+            # 锁条目行:band,arfcn,scstype,pci
             pc++
             bands[pc] = a[1]
             arfcns[pc] = a[2]
@@ -1082,13 +1191,13 @@ function atcmd_get_lte_lock()
         /^AT/ { next }
         {
             split($1, a, ",")
-            # forbidFlag,num 行：逗号分隔为2段且 forbid 尚未赋值
+            # forbidFlag,num 行:逗号分隔为2段且 forbid 尚未赋值
             if (forbid == "" && length(a[2]) > 0 && length(a[3]) == 0) {
                 forbid = a[1]
                 n = a[2]
                 next
             }
-            # 锁条目行：band,arfcn[,pci]
+            # 锁条目行:band,arfcn[,pci]
             pc++
             bands[pc] = a[1]
             arfcns[pc] = a[2]
@@ -1315,11 +1424,11 @@ function atcmd_get_sim_status_realtime()
     # 2: 卡被锁 SIM PIN/PUK locked
     # 3: SIMLOCK 锁定(暂不支持上报)
     # 10: 卡文件正在初始化 SIM Initializing
-    # 11: 卡初始化完成 （可接入网络）SIM Initialized (Network service available)
-    # 12: 卡初始化完成 （短信和电话本可以接入）SIM Ready (PBM and SMS access)
-    # 98: 卡物理失效 （PUK锁死或者卡物理    失效）
+    # 11: 卡初始化完成 (可接入网络)SIM Initialized (Network service available)
+    # 12: 卡初始化完成 (短信和电话本可以接入)SIM Ready (PBM and SMS access)
+    # 98: 卡物理失效 (PUK锁死或者卡物理    失效)
     # 99: 卡移除 SIM removed
-    # 100: 卡错误（初始化过程中，卡失败）
+    # 100: 卡错误(初始化过程中,卡失败)
 
     local ATCMD="AT^SIMSQ?"
     _exec_at "$ATCMD" $1 || return 1
@@ -1338,7 +1447,7 @@ function atcmd_get_sim_status_realtime()
         else if(sim_status=="12") status_text="SIM Ready (PBM and SMS access)"
         else if(sim_status=="98") status_text="卡物理失效(PUK锁死或者卡物理失效)"
         else if(sim_status=="99") status_text="SIM removed"
-        else if(sim_status=="100") status_text="卡错误(初始化过程中，卡失败)"
+        else if(sim_status=="100") status_text="卡错误(初始化过程中,卡失败)"
         else status_text=sim_status
         
         printf "%s", status_text
@@ -1353,11 +1462,11 @@ function atcmd_get_sim_status_realtime()
 function atcmd_get_sim_5GCore_realtime()
 {
     # +C5GREG: <n>,<stat>[,[<tac>],[<ci>],[<AcT>],...]
-    # n: 0：禁止+C5GREG的主动上报; 1：使能+C5GREG: <stat>的主动上报; 2: 更详细的上报信息
-    # stat: 0-未注册 1-已注册本地网 2-未注册但正在搜索 3-注册被拒绝 5-已注册漫游网 8：只允许紧急呼救
+    # n: 0:禁止+C5GREG的主动上报; 1:使能+C5GREG: <stat>的主动上报; 2: 更详细的上报信息
+    # stat: 0-未注册 1-已注册本地网 2-未注册但正在搜索 3-注册被拒绝 5-已注册漫游网 8:只允许紧急呼救
     # tac: 位置区码 (16 进制)
     # ci: 小区 ID(16 进制)
-    # AcT: 接入技术 10：EUTRAN-5GC 11：NR-5GC
+    # AcT: 接入技术 10:EUTRAN-5GC 11:NR-5GC
 
     local ATCMD="AT+C5GREG?"
     _exec_at "$ATCMD" $1 || return 1
@@ -1413,9 +1522,9 @@ function atcmd_get_sim_EREG_realtime()
     # <CR><LF>+CEREG: <n>,<stat>[,<lac>,<ci>[,<AcT>]]<CR><LF>
     # n: 0-关闭主动上报 1-开启stat主动上报 2-上报完整信息
     # stat: 0-未注册 1-已注册本地网 2-未注册但正在搜索 3-注册被拒绝 4-未知原因 5-已注册漫游网
-    # lac: 位置码信息，四个字符，16进制表示。（例：“00C3”＝10进制的195）
-    # ci: 小区信息，八个字符，16进制表示
-    # AcT: 整型值，当前网络的接入技术 0-GSM 1-GSM Compact 2-UTRAN 3-GSM w/EGPRS 4-UTRAN w/HSDPA 5-UTRAN w/HSUPA 6-UTRAN w/HSDPA 和HSUPA 7-E-UTRAN 10-EUTRAN-5GC 11-NR-5GC
+    # lac: 位置码信息,四个字符,16进制表示。(例:“00C3”＝10进制的195)
+    # ci: 小区信息,八个字符,16进制表示
+    # AcT: 整型值,当前网络的接入技术 0-GSM 1-GSM Compact 2-UTRAN 3-GSM w/EGPRS 4-UTRAN w/HSDPA 5-UTRAN w/HSUPA 6-UTRAN w/HSDPA 和HSUPA 7-E-UTRAN 10-EUTRAN-5GC 11-NR-5GC
 
     local ATCMD="AT+CEREG?"
     _exec_at "$ATCMD" $1 || return 1
@@ -1772,7 +1881,7 @@ function atcmd_HCSQ()
         echo "$(( v - 141 ))"
     }
     # SINR: 0=-20dB, 251=30dB, 255=unknown, step=0.2dB
-    # 返回一位小数的 dB 值，用整数*10 表示避免浮点
+    # 返回一位小数的 dB 值,用整数*10 表示避免浮点
     _sinr_to_db_x10() {
         local v="$1"
         [ -z "$v" ] || [ "$v" = "255" ] && { echo "null"; return; }
@@ -1925,7 +2034,7 @@ function atcme_init_e5_tdcfg()
     local net=$(( 100 + idx ))
     local tgt_lhcm="192.168.${net}.1,255.255.255.0,192.168.${net}.100,192.168.${net}.200"
 
-    # 仅在需要修改配置时停拨并切飞，避免带连接修改后路由或DHCP配置
+    # 仅在需要修改配置时停拨并切飞,避免带连接修改后路由或DHCP配置
     if [ "x${cur_mode}" != "x2" ] || [ "x${cur_postroute}" != "x2" ] || [ "x${cur_lhcm}" != "x${tgt_lhcm}" ]; then
         ATCMD="AT^SETAUTODIAL=0"
         _exec_at "$ATCMD" "$1"
@@ -2116,7 +2225,7 @@ function dial
 
     # 锁5G频段
     local nrBandLock=$(uci -q get sim.$ifname.nrBandLock)
-    # 去掉前导的 n/N（如 n78 → 78）
+    # 去掉前导的 n/N(如 n78 → 78)
     nrBandLock=$(echo "$nrBandLock" | sed 's/^[nN]//')
     # 锁5G PCI小区
     local nrPciLockEnable=$(uci -q get sim.$ifname.nrPciLockEnable)
@@ -2344,7 +2453,7 @@ function atcmd_e5_autodial()
 
     # 4. 锁5G频段
     local nrBandLock=$(uci -q get sim.${ifname}.nrBandLock)
-    # 去掉前导的 n/N（如 n78 → 78）
+    # 去掉前导的 n/N(如 n78 → 78)
     nrBandLock=$(echo "$nrBandLock" | sed 's/^[nN]//')
     # 锁5G PCI小区
     local nrPciLockEnable=$(uci -q get sim.${ifname}.nrPciLockEnable)
