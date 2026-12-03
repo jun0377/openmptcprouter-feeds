@@ -25,15 +25,28 @@ if [ -n "$OMR_TRACKER_INTERFACE" ] && [ -n "$OMR_TRACKER_DEVICE" ] && [ "$OMR_TR
 		exit 0
 	fi
 
-	# 读取接口的路由 metric 值（每个接口使用独立的路由表，表号即 metric）
+	# 读取接口的策略路由表号: 新版本把 ip4table 与 metric 解耦(如 metric=7, ip4table=105),
+	# 旧配置没有 ip4table 时回退到 metric, 保证向后兼容。
 	metric="$(uci -q get network.$OMR_TRACKER_INTERFACE.metric)"
+	table="$(uci -q get network.$OMR_TRACKER_INTERFACE.ip4table)"
+	case "$table" in
+		''|*[!0-9]*) table="$metric" ;;
+	esac
+
+	table6="$(uci -q get network.$OMR_TRACKER_INTERFACE.ip6table)"
+	case "$table6" in
+		''|*[!0-9]*) [ -n "$metric" ] && table6="6${metric}" || table6="" ;;
+	esac
+
 	# 检查路由表是否正确配置，满足以下任一条件则认为路由异常需要修复：
-	# 1. metric 为空（接口未分配路由表）
-	# 2. 接口有 IPv4 地址，但对应路由表（table $metric）中找不到该设备的路由
-	# 3. 接口有 IPv6 地址，但对应 IPv6 路由表（table 6${metric}）中找不到该设备的路由
-	if [ -z "$metric" ] || { [ -n "$OMR_TRACKER_DEVICE_IP" ] && [ -z "$(ip route show table $metric | grep $OMR_TRACKER_DEVICE)" ]; } || { [ -n "$OMR_TRACKER_DEVICE_IP6" ] && [ -z "$(ip -6 route show table 6${metric} | grep $OMR_TRACKER_DEVICE)" ]; }; then
-		_log "Routes not correctly set for $OMR_TRACKER_INTERFACE ($OMR_TRACKER_DEVICE table $metric) with IPs $OMR_TRACKER_DEVICE_IP $OMR_TRACKER_DEVICE_IP6"
-		logger -t "OMR" "<omr-tracker ${OMR_TRACKER_INTERFACE} ${OMR_TRACKER_DEVICE}> Routes not correctly set for $OMR_TRACKER_INTERFACE ($OMR_TRACKER_DEVICE table $metric) with IPs $OMR_TRACKER_DEVICE_IP $OMR_TRACKER_DEVICE_IP6"
+	# 1. 路由表号为空（接口未分配路由表）
+	# 2. 接口有 IPv4 地址，但对应路由表（table $table）中找不到该设备的路由
+	# 3. 接口有 IPv6 地址，但对应 IPv6 路由表（table $table6）中找不到该设备的路由
+	if [ -z "$table" ] \
+	|| { [ -n "$OMR_TRACKER_DEVICE_IP" ] && [ -z "$(ip route show table "$table" | grep "$OMR_TRACKER_DEVICE")" ]; } \
+	|| { [ -n "$table6" ] && [ -n "$OMR_TRACKER_DEVICE_IP6" ] && [ -z "$(ip -6 route show table "$table6" | grep "$OMR_TRACKER_DEVICE")" ]; }; then
+		_log "Routes not correctly set for $OMR_TRACKER_INTERFACE ($OMR_TRACKER_DEVICE table $table/$table6) with IPs $OMR_TRACKER_DEVICE_IP $OMR_TRACKER_DEVICE_IP6"
+		logger -t "OMR" "<omr-tracker ${OMR_TRACKER_INTERFACE} ${OMR_TRACKER_DEVICE}> Routes not correctly set for $OMR_TRACKER_INTERFACE ($OMR_TRACKER_DEVICE table $table/$table6) with IPs $OMR_TRACKER_DEVICE_IP $OMR_TRACKER_DEVICE_IP6"
 		
 		# 重载 MPTCP 以重建路由规则
 		/etc/init.d/mptcp reload "$OMR_TRACKER_DEVICE" >/dev/null 2>&1
