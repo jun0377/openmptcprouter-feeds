@@ -44,11 +44,11 @@ _login() {
 	# 序列号, 以CPU序列号作为整机序列号
 	[ -z "${serial}" ] && serial=$(cat /proc/cpuinfo | grep Serial | awk '{print $3}') && logger -t "OMR-VPS" "serial: ${serial}"
 	# curl -s -k -X POST https://36.133.201.26:65500/passwd?serial=0123456789
-	new_password="$(curl -s -k -X POST https://${serverip}:${serverport}/passwd?serial=${serial} | jsonfilter -e '@.password')"
+	new_password="$(curl --connect-timeout 5 --max-time 10 -s -k -X POST https://${serverip}:${serverport}/passwd?serial=${serial} | jsonfilter -e '@.password')"
 	# 遍历默认路由接口,触发系统路由选择不同出口网卡,这段逻辑存疑! 明明没有切换网卡的逻辑呀? 一直使用的都是默认网关对应的网口...
 	if [ -z "$new_password" ]; then
 		for intf in $(multipath 2>/dev/null | awk '/default/ { print $1 }'); do
-			new_password="$(curl -s -k -X POST https://${serverip}:${serverport}/passwd?serial=${serial})"
+			new_password="$(curl --connect-timeout 5 --max-time 10 -s -k -X POST https://${serverip}:${serverport}/passwd?serial=${serial})"
 			[ -n "$new_password" ] && break
 		done
 	fi
@@ -1416,7 +1416,7 @@ service_triggers() {
 
 # 模式切换只由 start_service -> work_mode_init 完成。
 # 若不做这个空实现, rc.common 会把 reload 回退成 start, 导致 uci commit openvpn/mqvpn
-# 触发整个模式流程重入(拆掉刚建好的规则/路由)。
+# 触发整个模式流程重入(拆掉刚建好的规则/路由)
 reload_service() {
 	logger -t "OMR-VPS" "<$FUNCNAME> reload ignored, mode is applied on start"
 	return 0

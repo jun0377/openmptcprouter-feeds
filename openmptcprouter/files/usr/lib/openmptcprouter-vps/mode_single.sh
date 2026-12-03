@@ -44,14 +44,14 @@ nft_snat() {
 	local mode="$(uci -q get global.global.mode)"
 	[ "$mode" != "single" ] && { 
 		logger -t "OMR-VPS" "<$FUNCNAME> mode is ${mode} not single! return now..."
-		return 
+		return 1
 	} 
 
 	# 2. 获取单卡模式所用链路, uci get global.single.channel
 	local channel="$(uci -q get global.single.channel)"
 	[ -z "$channel" ] && { 
 		logger -t "OMR-VPS" "<$FUNCNAME> unknown single channel! return now..."
-		return 
+		return 1
 	}
 
 	logger -t "OMR-VPS" "<$FUNCNAME> single channel: ${channel}"
@@ -60,7 +60,7 @@ nft_snat() {
 	local lan_ip="$(uci -q get network.lan.ipaddr)"
 	[ -z "$lan_ip" ] && { 
 		logger -t "OMR-VPS" "<$FUNCNAME> unknown lan_ip! return now..."
-		return 
+		return 1
 	}
 
 	logger -t "OMR-VPS" "<$FUNCNAME> lan_ip:${lan_ip}"
@@ -69,7 +69,7 @@ nft_snat() {
 	local lan_netmask="$(uci -q get network.lan.netmask)"
 	[ -z "$lan_netmask" ] && { 
 		logger -t "OMR-VPS" "<$FUNCNAME> unknown lan_netmask! return now..."
-		return 
+		return 1
 	}
 
 	logger -t "OMR-VPS" "<$FUNCNAME> lan_netmask:${lan_netmask}"
@@ -78,23 +78,19 @@ nft_snat() {
 	local lan_dev="$(uci -q get network.lan.device)"
 	[ -z "$lan_dev" ] && { 
 		logger -t "OMR-VPS" "<$FUNCNAME> unknown lan_dev! return now..."
-		return 
+		return 1
 	}
 
 	logger -t "OMR-VPS" "<$FUNCNAME> lan_dev:${lan_dev}"
 
-	# 当前单卡链路的物理网口名
+	# 当前单卡链路的物理网口名(仅用于日志, 拿不到不阻塞规则安装)
 	local wan_dev="$(ifstatus "$channel" 2>/dev/null | jsonfilter -q -e '@.l3_device')"
 	[ -z "$wan_dev" ] && wan_dev="$(ifstatus "$channel" 2>/dev/null | jsonfilter -q -e '@.device')"
 	[ -z "$wan_dev" ] && {
 		local sysfs="$(uci -q get sim.${channel}.usb)"
 		[ -n "$sysfs" ] && [ -d "$sysfs" ] && wan_dev="$(ls "$sysfs"/*/net/ 2>/dev/null | head -n 1)"
 	}
-	
-	[ -z "$wan_dev" ] && {
-		logger -t "OMR-VPS" "<$FUNCNAME> unknown wan_dev! return now..."
-		return 
-	}
+	[ -z "$wan_dev" ] && logger -t "OMR-VPS" "<$FUNCNAME> warning: wan_dev unknown, continue"
 
 	logger -t "OMR-VPS" "<$FUNCNAME> wan_dev:${wan_dev}"
 
@@ -103,7 +99,7 @@ nft_snat() {
 	local ip4table="$(uci -q get network.${channel}.ip4table)"
 	[ -z "$ip4table" ] && {
 		logger -t "OMR-VPS" "<$FUNCNAME> unknown ip4table for ${channel}! return now..."
-		return
+		return 1
 	}
 
 	local prefix="$(echo "$lan_netmask" | awk -F. '{c=0; for(i=1;i<=4;i++){n=$i+0; for(b=0;b<8;b++){c+=and(n,1); n=rshift(n,1)}} print c}')"
@@ -166,11 +162,15 @@ stop_mode_single() {
 			;;
 	esac
 
-	# 清除单卡模式策略规则
-	uci -q delete network.omr_single_lan
-	uci -q commit network
-	/etc/init.d/network reload >/dev/null 2>&1
-	logger -t "OMR-VPS" "<$FUNCNAME> delete network.omr_single_lan"
+	# 清除单卡模式策略规则(仅在规则存在时提交/重载, 避免每次切换都触发 netifd reload)
+	if [ "$(uci -q get network.omr_single_lan)" = "rule" ]; then
+		uci -q delete network.omr_single_lan
+		uci -q commit network
+		/etc/init.d/network reload >/dev/null 2>&1
+		logger -t "OMR-VPS" "<$FUNCNAME> delete network.omr_single_lan"
+	else
+		logger -t "OMR-VPS" "<$FUNCNAME> network.omr_single_lan not found, skip reload"
+	fi
 
 	# 旧版本遗留的备份键由 mode_manager.sh 迁移, 这里清理
 	if [ -n "$(uci -q get openmptcprouter.settings.single_wan_networks_backup)" ]; then

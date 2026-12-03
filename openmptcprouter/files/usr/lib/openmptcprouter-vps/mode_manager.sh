@@ -82,7 +82,7 @@ _zone_snapshot() {
 }
 
 _zone_restore() {
-	local snap masq networks net
+	local snap masq networks net current_masq current_networks
 
 	snap="$(uci -q get openmptcprouter.settings.${ZONE_BACKUP_KEY})"
 	[ -n "$snap" ] || return 0
@@ -91,6 +91,15 @@ _zone_restore() {
 	masq="${snap%%|*}"
 	networks="${snap#*|}"
 	[ -z "$masq" ] && masq="0"
+
+	# 已经是原值就不重复提交/重载防火墙
+	current_masq="$(uci -q get firewall.zone_wan.masq)"
+	[ -z "$current_masq" ] && current_masq="0"
+	current_networks="$(uci -q get firewall.zone_wan.network)"
+	if [ "$current_masq" = "$masq" ] && [ "$current_networks" = "$networks" ]; then
+		mode_log "restore zone_wan: already original, skip"
+		return 0
+	fi
 
 	uci -q del firewall.zone_wan.network
 	for net in $networks; do
@@ -104,12 +113,21 @@ _zone_restore() {
 
 # 将 zone_wan 收窄到指定接口集合, 并开启 masquerade
 _zone_apply() {
-	local ifaces="$1" net
+	local ifaces="$1" net current_masq current_networks
 
 	[ -n "$ifaces" ] || return 0
 	[ "$(uci -q get firewall.zone_wan)" = "zone" ] || return 0
 
 	_zone_snapshot
+
+	# 已经是目标值就不重复提交/重载防火墙(selfheal 时可省一次 reload)
+	current_masq="$(uci -q get firewall.zone_wan.masq)"
+	current_networks="$(uci -q get firewall.zone_wan.network)"
+	if [ "$current_masq" = "1" ] && [ "$current_networks" = "$ifaces" ]; then
+		mode_log "apply zone_wan: already target, skip"
+		return 0
+	fi
+
 	uci -q del firewall.zone_wan.network
 	for net in $ifaces; do
 		uci -q add_list firewall.zone_wan.network="$net"
@@ -132,9 +150,9 @@ teardown_all() {
 	# tracker 先停, 避免它在规则/路由尚未稳定的中间态上重算
 	/etc/init.d/omr-tracker stop >/dev/null 2>&1
 
-	# 停聚合(隧道) -> 负载均衡(mwan3) -> 单卡(策略规则), 三个 stop 都要求幂等
-	stop_mode_aggregate
+	# 先停 mwan3(避免它继续响应 ifdown 事件), 再停聚合隧道, 最后清单卡规则
 	stop_mode_balance
+	stop_mode_aggregate
 	stop_mode_single
 
 	# 统一恢复原始 firewall WAN 区
@@ -150,9 +168,10 @@ teardown_all() {
 apply_single_mode() {
 	local channel
 
-	nft_snat
+	nft_snat || return 1
 	channel="$(uci -q get global.single.channel)"
-	[ -n "$channel" ] && _zone_apply "$channel"
+	[ -n "$channel" ] || return 1
+	_zone_apply "$channel"
 	return 0
 }
 
@@ -179,6 +198,33 @@ apply_balance_mode() {
 # 聚合模式
 apply_aggregate_mode() {
 	config_load openmptcprouter
+
+	# 先按本地已保存的配置拉起目标 VPN，再向 VPS 同步参数。
+	# 开机时 5G 模组/PPPoE 往往还没就绪，_config_service 的登录会失败；
+	# 若等到登录成功再拉起 VPN，teardown 写下的 enable=0 会让隧道一直起不来。
+	local vpn_type="$(uci -q get openmptcprouter.settings.vpn)"
+	[ -z "$vpn_type" ] && vpn_type="selfvpn"
+	case "$vpn_type" in
+		mqvpn)
+			# 没有 key 时 mqvpn 无法认证，等 _config_service 同步后再启动
+			if [ -n "$(uci -q get mqvpn.settings)" ] && [ -n "$(uci -q get mqvpn.auth.key)" ]; then
+				uci -q set mqvpn.settings.enable=1
+				uci -q commit mqvpn
+				/etc/init.d/mqvpn start >/dev/null 2>&1
+			fi
+			;;
+		selfvpn)
+			[ -x /etc/init.d/selfvpn ] && /etc/init.d/selfvpn start >/dev/null 2>&1
+			;;
+		openvpn)
+			if [ -n "$(uci -q get openvpn.omr)" ] && [ -f /etc/luci-uploads/client.key ]; then
+				uci -q set openvpn.omr.enabled=1
+				uci -q commit openvpn
+				/etc/init.d/openvpn start >/dev/null 2>&1
+			fi
+			;;
+	esac
+
 	config_foreach _get_local_wan_ip interface
 	config_foreach _config_service server
 	uci -q commit openmptcprouter >/dev/null 2>&1
@@ -195,8 +241,11 @@ _verify_mode() {
 	case "$mode" in
 		single)
 			lookup="$(uci -q get network.omr_single_lan.lookup)"
-			[ -n "$lookup" ] && [ -z "$(ip -4 rule show 2>/dev/null | grep -E "lookup ${lookup}\$")" ] && \
+			if [ -z "$lookup" ]; then
+				mode_log "WARN: single-mode rule not configured"
+			elif [ -z "$(ip -4 rule show 2>/dev/null | grep -E "lookup ${lookup}\$")" ]; then
 				mode_log "WARN: single-mode rule for table ${lookup} missing"
+			fi
 			;;
 		balance)
 			/etc/init.d/mwan3 running >/dev/null 2>&1 || mode_log "WARN: mwan3 not running"

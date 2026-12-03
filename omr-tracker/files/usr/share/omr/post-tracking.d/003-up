@@ -102,10 +102,10 @@ if [ "$OMR_TRACKER_INTERFACE" = "glorytun" ] || [ "$OMR_TRACKER_INTERFACE" = "om
 			logger -t "OMR" "<omr-tracker ${OMR_TRACKER_INTERFACE} ${OMR_TRACKER_DEVICE}> Tunnel up : Replace default route by load balancing to $OMR_TRACKER_DEVICE_GATEWAY"
 			set_vpn_balancing_routes "$OMR_TRACKER_DEVICE_GATEWAY"
 		fi
-		# 如果 VPS 连接脚本未运行，则重启它
-		if [ "$(pgrep -f openmptcprouter-vps)" = "" ]; then
-			/etc/init.d/openmptcprouter-vps restart >/dev/null 2>&1 &
-		fi
+		# 注意: 这里不要重启 openmptcprouter-vps。
+		# omrvpn/glorytun/omr6in4 是 VPN overlay, 它们的 up 是 apply 的结果,
+		# 在 overlay up 时再触发 apply 会 teardown 掉刚建好的隧道, 形成反复拆除重建的循环。
+		# VPS 配置同步/重启应由 underlay 接口(sim*/wan/eth*)的 up 事件触发。
 		# 如果 Shadowsocks 启用，清理 UDP 连接跟踪记录
 		[ -n "$(uci -q get shadowsocks-libev.sss0)" ] && [ "$(uci -q get shadowsocks-libev.sss0.disabled)" != "1" ] && conntrack -D -p udp >/dev/null 2>&1
 		# 调试模式下，输出新的路由信息
@@ -321,7 +321,12 @@ if [ "$multipath_config" = "master" ]; then
 		ip -6 route replace default via $OMR_TRACKER_DEVICE_GATEWAY6 dev $OMR_TRACKER_DEVICE table 6991337 $initcwrwnd >/dev/null 2>&1
 	fi
 	# 检查是否需要重启 VPS 连接脚本
-	if { [ -n "$OMR_TRACKER_INTERFACE" ] && [ "$(uci -q get openmptcprouter.$OMR_TRACKER_INTERFACE.lc)" = "" ]; } || [ $(($(date +"%s") + $((10 + RANDOM % 10)) - $(uci -q get openmptcprouter.$OMR_TRACKER_INTERFACE.lc))) -gt 3600 ] || [ "$(uci -q show openmptcprouter | grep get_config=\'1\')" != "" ] || [ "$(uci -q show openmptcprouter | grep admin_error=\'1\')" != "" ]; then
+	# 只允许 underlay 接口(sim*/wan/eth*)触发; VPN overlay(omrvpn/glorytun/omr6in4)的 up
+	# 是 apply 的结果, 不能反过来触发 apply, 否则会反复 teardown/rebuild。
+	if [ "$OMR_TRACKER_INTERFACE" != "omrvpn" ] \
+	&& [ "$OMR_TRACKER_INTERFACE" != "glorytun" ] \
+	&& [ "$OMR_TRACKER_INTERFACE" != "omr6in4" ] \
+	&& { { [ -n "$OMR_TRACKER_INTERFACE" ] && [ "$(uci -q get openmptcprouter.$OMR_TRACKER_INTERFACE.lc)" = "" ]; } || [ $(($(date +"%s") + $((10 + RANDOM % 10)) - $(uci -q get openmptcprouter.$OMR_TRACKER_INTERFACE.lc))) -gt 3600 ] || [ "$(uci -q show openmptcprouter | grep get_config=\'1\')" != "" ] || [ "$(uci -q show openmptcprouter | grep admin_error=\'1\')" != "" ]; }; then
 		[ "$(pgrep -f openmptcprouter-vps)" = "" ] && {
 			/etc/init.d/openmptcprouter-vps restart >/dev/null 2>&1 &
 			uci -q set openmptcprouter.$OMR_TRACKER_INTERFACE.lc=$(date +"%s")
