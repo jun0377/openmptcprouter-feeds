@@ -4,6 +4,8 @@
 # Copyright (C) 2018-2025 Ycarus (Yannick Chabanois) <ycarus@zugaina.org>
 # Released under GPL 3. See LICENSE for the full terms.
 
+# 根据工作模式（单卡/负载均衡/聚合）为相应 WAN 接口启动 procd 管理的`/bin/omr-tracker` 探测实例，并附带 DNS 和管理服务器探测，持续检测链路质量、执行`post-tracking.d` 钩子来驱动 MPTCP、路由和 DNS 的上下线行为
+
 # shellcheck disable=SC2034
 {
 	START=90								# 启动优先级，数值越大启动越晚
@@ -97,11 +99,11 @@ _launch_tracker() {
 
 	logger -t "OMR" "<omr-tracker> $1"
 
-	# 跳过回环接口和LAN接口(以lan开头)
-	case "$1" in
+	[ -z "$1" ] && return									# 跳过空接口
+
+	case "$1" in											# 跳过回环接口和LAN接口(以lan开头)
 		loopback|lan*|if0*) return;;
 	esac
-	[ -z "$1" ] && return
 	
 	# 声明局部变量
 	local hosts hosts6 timeout count tries tries_up interval interval_tries options type enabled wait_test ipv6 proto server_http_test size max_ttl failure_loss failure_interval failure_latency recovery_loss recovery_latency family reliability
@@ -115,18 +117,15 @@ _launch_tracker() {
 	if [ "$1" = "omrvpn" ]; then
 		case "$(uci -q get openmptcprouter.settings.vpn)" in
 			openvpn)
-				# openvpn 的隧道设备, 默认 tun0
-				ifname="$(uci -q get openvpn.omr.dev)"
+				ifname="$(uci -q get openvpn.omr.dev)"							# openvpn, 默认 tun0
 				[ -z "$ifname" ] && ifname="tun0"
 				;;
 			mqvpn)
-				# mqvpn 的隧道设备, 默认 mqvpn0
-				ifname="$(uci -q get mqvpn.interface.tun_name)"
+				ifname="$(uci -q get mqvpn.interface.tun_name)"					# mqvpn, 默认 mqvpn0
 				[ -z "$ifname" ] && ifname="mqvpn0"
 				;;
 			selfvpn)
-				# selfvpn 的隧道设备, 默认 stun
-				ifname="$(uci -q get selfvpn.selfvpn.interface)"
+				ifname="$(uci -q get selfvpn.selfvpn.interface)"				# selfvpn, 默认 stun
 				[ -z "$ifname" ] && ifname="stun"
 				;;
 		esac
@@ -135,12 +134,11 @@ _launch_tracker() {
 	# 未解析到设备名时(非 omrvpn 接口, 或其它 VPN 类型), 回退到 netifd 报告的设备名(l3_device)
 	[ -z "$ifname" ] && ifname=$(ifstatus "$1" | jsonfilter -q -e '@["l3_device"]')
 	[ -z "$ifname" ] && ifname=$(ifstatus "$1_4" | jsonfilter -q -e '@["l3_device"]')
-	# 如果设备名包含@符号，取真实设备名
 	[ -n "$(echo $ifname | grep '@')" ] && ifname=$(ifstatus "$1" | jsonfilter -q -e '@["device"]')
 	
 	# 仍然无法获取真实设备名, 直接退出
 	[ -z "$ifname" ] && {
-		# logger -t "OMR" "<omr-tracker> $1 unknown interface! exit now..."
+		logger -t "OMR" "<omr-tracker> $1 unknown interface! exit now..."
 		return
 	}
 
@@ -154,9 +152,8 @@ _launch_tracker() {
 	config_get proto "$1" proto
 	config_get disabled "$1" disabled
 
-	# 如果是omrvpn接口且VPN类型为none，跳过
+	# 聚合隧道类型未知
 	[ "$1" = "omrvpn" ] && [ "$(uci -q get openmptcprouter.settings.vpn)" = "none" ] && return
-	# TODO: 添加openvpn接口处理逻辑
 
 	[ "${ifenabled}" = "0" ] && return
 	[ "${enabled}" = "0" ] && return
@@ -168,26 +165,23 @@ _launch_tracker() {
 	ifdevice=$(ifstatus "$1" | jsonfilter -q -e '@["device"]')
 
 	# 设置默认值
-	[ -z "${interval}" ] && interval=2
-	[ -z "${interval_tries}" ] && interval_tries=1
-	[ -z "${count}" ] && count=2
-	[ -z "${max_ttl}" ] && max_ttl=60
-	[ -z "${size}" ] && size=56
-	[ -z "${check_quality}" ] && check_quality=0
-	[ -z "${tries}" ] && tries=5
-	[ -z "${reliability}" ] && reliability=1
-	[ -z "${tries_up}" ] && tries_up=${tries}
+	[ -z "${interval}" ] && interval=2											# 两轮探测之间的间隔（秒）
+	[ -z "${interval_tries}" ] && interval_tries=1								# 同一轮内重试探测的间隔（秒）
+	[ -z "${count}" ] && count=2												# 每次探测发送的 ICMP 包数
+	[ -z "${max_ttl}" ] && max_ttl=60											# 探测包最大 TTL
+	[ -z "${size}" ] && size=56													# ICMP 负载大小（字节）
+	[ -z "${check_quality}" ] && check_quality=0								# 是否启用链路质量检查（延迟/丢包），0=关闭
+	[ -z "${tries}" ] && tries=5												# 上次正常时，连续失败多少次判定为 ERROR
+	[ -z "${reliability}" ] && reliability=1									# 可靠性参数（默认 1，透传给探测进程）
+	[ -z "${tries_up}" ] && tries_up=${tries}									# 上次异常时，连续成功多少次判定恢复为 OK
 
 	# 如果全局禁用了IPv6，则覆盖接口的IPv6设置
 	[ "$(uci -q get openmptcprouter.settings.disable_ipv6)" = "1" ] && ipv6="0"
 	[ -z "${family}" ] && family='ipv4'
 
-	# 使用procd创建进程实例
-	procd_open_instance "$1"
-	# 设置要执行的命令及其参数
-	procd_set_param command /bin/omr-tracker "$1" $options
-	# 通过环境变量传递所有配置参数
-	procd_append_param env "OMR_TRACKER_HOSTS=$hosts"
+	procd_open_instance "$1"													# 创建omr-trakcer进程实例
+	procd_set_param command /bin/omr-tracker "$1" $options						# 设置要执行的命令及其参数
+	procd_append_param env "OMR_TRACKER_HOSTS=$hosts"							# 通过环境变量传递所有配置参数
 	procd_append_param env "OMR_TRACKER_HOSTS6=$hosts6"
 	procd_append_param env "OMR_TRACKER_TIMEOUT=$timeout"
 	procd_append_param env "OMR_TRACKER_SIZE=$size"
@@ -214,12 +208,9 @@ _launch_tracker() {
 	procd_append_param env "OMR_TRACKER_WAIT_TEST=$wait_test"
 	procd_append_param env "OMR_TRACKER_SERVER_HTTP_TEST=$server_http_test"
 	procd_append_param env "OMR_TRACKER_SERVER_TEST=$server_test"
-	# 设置文件描述符限制
-	procd_set_param limits nofile="51200 51200"
-	# 设置进程退出后的重启策略：0次尝试，10秒后重启
-	procd_set_param respawn 0 10 0
-	# 启用stderr输出
-	procd_set_param stderr 1
+	procd_set_param limits nofile="51200 51200"									# 设置文件描述符限制
+	procd_set_param respawn 0 10 0												# 设置进程退出后的重启策略：0次尝试，10秒后重启
+	procd_set_param stderr 1													# 启用stderr输出
 	procd_close_instance
 
 	logger -t "OMR" "<omr-tracker> $1 ${ifname} Done..."
@@ -283,15 +274,12 @@ omr_tracker_aggregate() {
 		config_load network
 		config_foreach _launch_tracker interface
 	fi
-
-	# 检查管理平台连通性
-	_launch_server_tracker
 }
 
 # 负载均衡模式
 omr_tracker_balance() {
-	# 检查管理平台连通性
-	_launch_server_tracker
+	# 接口健康检查由 mwan3 负责，这里只保留模式入口
+	return 0
 }
 
 # 单卡模式
@@ -324,16 +312,16 @@ start_service() {
 	logger -t "OMR" "<omr-tracker> <$FUNCNAME> $@"
 
 	local instance="$1"
+
 	if [ -z "$instance" ]; then
+
 		logger -t "OMR" "<omr-tracker> Launching..."
 	
 		count=1111
 	
-		# 检查dns服务是否正常
-		_launch_dns_tracker
+		_launch_dns_tracker																# 启动dns检测服务
 
-		# 获取工作模式
-		local work_mode=$(uci get global.global.mode)
+		local work_mode=$(uci get global.global.mode)									# 获取工作模式
 		[ -z "${work_mode}" ] && {
 			logger -t "OMR" "<omr-tracker> work_mode unknown! exit now..."
 			return
@@ -341,20 +329,23 @@ start_service() {
 
 		logger -t "OMR" "<omr-tracker> work_mode:${work_mode}"
 
-		# 聚合模式
-		[ "${work_mode}" = "aggregate" ] && omr_tracker_aggregate
-		# 单卡模式
-		[ "${work_mode}" = "single" ] && {
-			# 检查单卡链路
-			omr_tracker_single
-			# 检查管理平台连通性
-			_launch_server_tracker
-		}
-		# 负载均衡模式
-		[ "${work_mode}" = "balance" ] && omr_tracker_balance
+		case "${work_mode}" in
+			aggregate)	omr_tracker_aggregate ;;									# 聚合模式时启动聚合隧道探测
+			single)		omr_tracker_single ;;										# 单卡模式时启动单卡链路质量探测
+			balance)	omr_tracker_balance ;;										# 负载均衡模式的接口检查由 mwan3 负责
+			*)
+				logger -t "OMR" "<omr-tracker> unknown work_mode:${work_mode}! exit now..."
+				return
+				;;
+		esac
+
+		# 检查管理平台连通性（所有模式共用）
+		_launch_server_tracker
 
 		logger -t "OMR" "<omr-tracker> ${work_mode} launched"
-	else
+
+	else																			# 启动指定接口探测
+
 		logger -t "OMR" "<omr-tracker> instance:${instance} Launching..."
 		config_load network
 		_launch_tracker ${instance}

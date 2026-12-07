@@ -30,8 +30,6 @@ _mode_lock() {
 	mkdir -p /var/lock
 	exec 9>"${MODE_LOCK_FILE}"
 
-	# 注意: 本机 BusyBox 的 flock 不支持 -w, 用 -xn + 循环自己实现超时。
-	# 等待期间每 30s 记一条日志; 上限 600s, 避免另一个 apply 异常卡死时无限阻塞。
 	local waited=0
 	while ! flock -xn 9; do
 		if [ "$waited" -gt 0 ] && [ $((waited % 30)) -eq 0 ]; then
@@ -225,6 +223,8 @@ apply_aggregate_mode() {
 			;;
 	esac
 
+	# 每轮重新采集，避免 5 轮 apply 循环中全局 wanips 持续累加
+	wanips=""
 	config_foreach _get_local_wan_ip interface
 	config_foreach _config_service server
 	uci -q commit openmptcprouter >/dev/null 2>&1
@@ -271,7 +271,7 @@ _verify_mode() {
 # ---------------------------------------------------------------------------
 # 主入口: 使指定工作模式生效
 # ---------------------------------------------------------------------------
-omr_mode_apply() {
+mode_apply() {
 	local mode rc=0 round=0 latest
 	local max_round=5
 

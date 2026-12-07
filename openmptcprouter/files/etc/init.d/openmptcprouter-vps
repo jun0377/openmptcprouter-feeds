@@ -6,7 +6,7 @@ START=99
 
 USE_PROCD=1
 
-EXTRA_COMMANDS="backup_send backup_get backup_list get_openvpn_key token set_vpn_ip"
+EXTRA_COMMANDS="backup_send backup_get set_vpn_ip"
 
 . /usr/lib/unbound/iptools.sh
 
@@ -30,7 +30,7 @@ fi
 
 # VPS服务器的认证登录
 _login() {
-	local username password auth
+	local username password auth new_password intf
 	
 	# 从配置文件/etc/config/openmptcprouter中获取用户名、密码、端口
 	username="$(uci -q get openmptcprouter.${servername}.username)"		# uci get openmptcprouter.vps.username
@@ -45,10 +45,12 @@ _login() {
 	[ -z "${serial}" ] && serial=$(cat /proc/cpuinfo | grep Serial | awk '{print $3}') && logger -t "OMR-VPS" "serial: ${serial}"
 	# curl -s -k -X POST https://36.133.201.26:65500/passwd?serial=0123456789
 	new_password="$(curl --connect-timeout 5 --max-time 10 -s -k -X POST https://${serverip}:${serverport}/passwd?serial=${serial} | jsonfilter -e '@.password')"
-	# 遍历默认路由接口,触发系统路由选择不同出口网卡,这段逻辑存疑! 明明没有切换网卡的逻辑呀? 一直使用的都是默认网关对应的网口...
+	# 默认出口取密码失败时，按默认路由接口逐个重试：
+	# 必须带 --interface，否则等于重复请求同一出口；返回值同样要解析 @.password。
 	if [ -z "$new_password" ]; then
-		for intf in $(multipath 2>/dev/null | awk '/default/ { print $1 }'); do
-			new_password="$(curl --connect-timeout 5 --max-time 10 -s -k -X POST https://${serverip}:${serverport}/passwd?serial=${serial})"
+		for intf in $(multipath 2>/dev/null | awk '/default/ { print $1 }' | sort -u); do
+			[ -n "$intf" ] || continue
+			new_password="$(curl --connect-timeout 5 --max-time 10 -s -k --interface "$intf" -X POST https://${serverip}:${serverport}/passwd?serial=${serial} | jsonfilter -e '@.password')"
 			[ -n "$new_password" ] && break
 		done
 	fi
@@ -196,7 +198,7 @@ _set_json() {
 }
 
 # 当你在路由器上更新了 OpenVPN 端口或加密算法，本地对比不一致时， _set_openvpn_vps 会把这些设置同步到 VPS
-# 当 VPS 返回的客户端密钥与本地不一致时， _set_openvpn_vps 会打 get_config 标记。随后通过显式调用 get_openvpn_key <servername> ，从 VPS 拉取并写入客户端密钥/证书/CA 文件
+# 当 VPS 返回的客户端密钥与本地不一致时， _set_openvpn_vps 会打 get_config 标记，随后由 _set_config_from_vps 拉取并写入客户端密钥/证书/CA 文件
 _set_openvpn_vps() {
 
 	local enabled="$(uci -q get openvpn.omr.enabled)"
@@ -256,28 +258,6 @@ _set_openvpn_vps() {
 	else
 		echo 1
 	fi
-}
-
-# 外部调用，从VPN获取OpenVPN的密钥，并重启OpenVPN服务
-get_openvpn_key() {
-	servername=$2
-	[ -z "$vps_config" ] && vps_config=$(_get_json "config?serial=${serial}")
-	[ -z "$vps_config" ] && return
-	openvpn_client_key="$(echo "$vps_config" | jsonfilter -q -e '@.openvpn.client_key')"
-	[ -n "$openvpn_client_key" ] && {
-		echo $openvpn_client_key | base64 -d > /etc/luci-uploads/client.key
-	}
-	openvpn_client_crt="$(echo "$vps_config" | jsonfilter -q -e '@.openvpn.client_crt')"
-	[ -n "$openvpn_client_crt" ] && {
-		echo $openvpn_client_crt | base64 -d > /etc/luci-uploads/client.crt
-	}
-	openvpn_client_ca="$(echo "$vps_config" | jsonfilter -q -e '@.openvpn.client_ca')"
-	[ -n "$openvpn_client_ca" ] && {
-		echo $openvpn_client_ca | base64 -d > /etc/luci-uploads/ca.crt
-	}
-	[ -n "$openvpn_client_key" ] && [ -n "$openvpn_client_crt" ] && [ -n "$openvpn_client_ca" ] && {
-		[ "$(uci -q get openvpn.omr.enabled)" ] && /etc/init.d/openvpn restart
-	}
 }
 
 # 从VPS获取配置，同步到本地
@@ -361,7 +341,7 @@ _get_vps_config() {
 	# mqvpn配置: 同步 VPS 地址与 QUIC 监听端口
 	mqvpn_port_tmp="$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.port')"
 	[ -z "$mqvpn_port_tmp" ] && mqvpn_port_tmp="65443"
-	# mqvpn.server.port 是用户意图(由 _set_mqvpn_vps 推送到 VPS): 只有本地没设时才用 VPS 的值回填
+	# mqvpn.server.port 是用户意图(当前 _set_mqvpn_vps 只拉不推): 只有本地没设时才用 VPS 的值回填
 	[ -n "$(uci -q get mqvpn.server.port)" ] && mqvpn_port_tmp="$(uci -q get mqvpn.server.port)"
 	if [ -n "$(uci -q get mqvpn.server)" ] && { [ "$(uci -q get mqvpn.server.ip)" != "$vpsip" ] || [ "$(uci -q get mqvpn.server.port)" != "$mqvpn_port_tmp" ]; } && [ "$(uci -q get openmptcprouter.settings.ha)" != "1" ]; then
 		uci -q batch <<-EOF >/dev/null
@@ -375,30 +355,6 @@ _get_vps_config() {
 		fi
 	fi
 }
-
-# 从VPS同步端口重定向配置
-# _set_redirect_ports_from_vps() {
-
-# 	logger -t "OMR-VPS" "<$FUNCNAME>..."
-
-# 	redirect_ports=$1
-# 	[ -z "$vps_config" ] && vps_config=$(_get_json "config?serial=${serial}")
-# 	[ -z "$vps_config" ] && return
-# 	redirect_ports_current="$(echo "$vps_config" | jsonfilter -q -e '@.shorewall.redirect_ports')"
-# 	[ "$redirect_ports" = "1" ] && redirect_ports_request="enable"
-# 	[ "$redirect_ports" = "0" ] && redirect_ports_request="disable"
-
-# 	logger -t "OMR-VPS" "<$FUNCNAME> redirect_ports_request=${redirect_ports_request}"
-# 	logger -t "OMR-VPS" "<$FUNCNAME> redirect_ports=${redirect_ports_current}"
-
-# 	if [ "$redirect_ports_request" != "$redirect_ports_current" ]; then
-# 		settings='{"redirect_ports": "'$redirect_ports_request'"}'
-# 		echo $(_set_json "shorewall" "$settings")
-# 	else
-# 		echo 1
-# 	fi
-
-# }
 
 # 和VPS同步MPTCP配置
 _set_mptcp_vps() {
@@ -511,330 +467,6 @@ _set_sipalg() {
 	local settings='{"enable" : "'$sipalg'"}'
 	result=$(_set_json "sipalg" "$settings")
 }
-
-# _vps_firewall_redirect_port() {
-# 	local src proto src_dport section
-# 	section=$1
-# 	config_get src $1 src
-# 	config_get proto $1 proto "tcp udp"
-# 	config_get src_dport $1 src_dport
-# 	config_get family $1 family "ipv4"
-# 	config_get enabled $1 enabled "1"
-# 	config_get src_dip $1 src_dip
-# 	config_get dest_ip $1 dest_ip
-# 	config_get dest_port $1 dest_port
-# 	config_get src_ip $1 src_ip
-# 	config_get v2ray $1 v2ray "0"
-# 	config_get name $1 name
-# 	config_get dmz $1 dmz "0"
-# 	config_get target $1 target "REDIRECT"
-# 	[ "$target" = "MARK" ] && return
-# 	[ "$target" = "DSCP" ] && return
-# 	if [ -z "$src_dport" ] && [ -n "$dest_port" ]; then
-# 		src_dport=$dest_port
-# 	fi
-# 	if [ "$dmz" = "1" ] && [ "$src_dport" != "2-64999" ]; then
-# 		uci -q batch <<-EOF >/dev/null
-# 			set firewall.${section}.src_dport='2-64999'
-# 			commit firewall
-# 		EOF
-# 		src_dport='2-64999'
-# 	fi
-# 	[ -n "$src_dport" ] && src_dport=$(echo $src_dport | sed 's/:/-/')
-# 	if [ -n "$src_dport" ] && [ "$(echo $src_dport | cut -d'-' -f2)" -ge "65000" ]; then
-# 		logger -t "OMR-VPS" "You can't redirect ports >= 65000, they are needed by OpenMPTCProuter Server part"
-# 		enabled="0"
-# 		#uci -q delete firewall.$1
-# 		#return
-# 	fi
-
-# 	[ "$proto" = "all" ] && proto="tcp udp"
-# 	[ "$proto" = "" ] && proto="tcp udp"
-# 	[ "$src" = "vpn" ] && [ -n "$proto" ] && [ -n "$src_dport" ] && [ "$enabled" != "0" ] && [ "$name" != "Allow-DHCP-Request-VPN" ] && {
-# 		for protoi in $proto; do
-# 			checkfw=""
-# 			if [ "$family" = "ipv4" ]; then
-# 				if [ "$src_dip" = "" ] && [ "$src_ip" = "" ]; then
-# 					checkfw=$(echo "$vpsfwlist" | grep "$src_dport	# OMR $username redirect router $src_dport port $protoi")
-# 				else
-# 					comment=""
-# 					[ -n "$src_dip" ] && {
-# 						comment=" to $src_dip"
-# 						if [ ! -f /usr/sbin/nft ]; then
-# 							$IPTABLESSAVE --counters | sed "s:-d $src_dip/32::g" | $IPTABLESRESTORE -w
-# 						else
-# 							rule=$(nft -a list table inet fw4 | grep -m1 "ip daddr $src_dip")
-# 							[ -n "$rule" ] && {
-# 								handle=$(echo $rule | awk '{ print $NF }')
-# 								nft replace rule inet fw4 dstnat_lan handle ${handle} $(echo $rule | awk '{ sub(" comment.*$",""); print }' | sed "s/ip daddr ${src_dip}//") 2>&1 >/dev/null
-# 							}
-# 							rule=$(nft -a list table inet fw4 | grep -m1 "ip daddr $src_dip")
-# 							[ -n "$rule" ] && {
-# 								handle=$(echo $rule | awk '{ print $NF }')
-# 								nft replace rule inet fw4 dstnat_vpn handle $handle $(echo $rule | awk '{ sub(" comment.*$",""); print }' | sed "s/ip daddr ${src_dip}/meta nfproto ipv4/") 2>&1 >/dev/null
-# 							}
-# 						fi
-# 					}
-# 					[ -n "$src_ip" ] && comment=" from $src_ip"
-# 					if [ "$target" = "ACCEPT" ]; then
-# 						checkfw=$(echo "$vpsfwlist" | grep "# OMR $username open router $src_dport port ${protoi}${comment}")
-# 					else
-# 						checkfw=$(echo "$vpsfwlist" | grep "# OMR $username redirect router $src_dport port ${protoi}${comment}")
-# 					fi
-# 				fi
-# 			else
-# 				if [ "$src_dip" = "" ] && [ "$src_ip" = "" ]; then
-# 					if [ "$target" = "ACCEPT" ]; then
-# 						checkfw=$(echo "$vpsfw6list" | grep "$src_dport	# OMR $username open router $src_dport port $protoi")
-# 					else
-# 						checkfw=$(echo "$vpsfw6list" | grep "$src_dport	# OMR $username redirect router $src_dport port $protoi")
-# 					fi
-# 				else
-# 					comment=""
-# 					[ -n "$src_dip" ] && comment=" to $src_dip"
-# 					[ -n "$src_ip" ] && comment=" from $src_ip"
-# 					if [ "$target" = "ACCEPT" ]; then
-# 						checkfw=$(echo "$vpsfw6list" | grep "# OMR $username open router $src_dport port ${protoi}${comment}")
-# 					else
-# 						checkfw=$(echo "$vpsfw6list" | grep "# OMR $username redirect router $src_dport port ${protoi}${comment}")
-# 					fi
-# 				fi
-# 			fi
-# 			if [ "$checkfw" = "" ]; then
-# 				settings='{"name" : "router '$src_dport'","port" : "'$src_dport'","source_dip" : "'$src_dip'","source_ip" : "'$src_ip'","proto" : "'$protoi'","fwtype" : "'$target'","ipproto" : "'$family'"}'
-# 				result=$(_set_json "shorewallopen" "$settings")
-# 			fi
-# 			if [ "$family" = "ipv4" ]; then
-# 				if [ "$src_dip" = "" ] && [ "$src_ip" = "" ]; then
-# 					if [ "$target" = "ACCEPT" ]; then
-# 						vpsfwlist=$(echo "$vpsfwlist" | grep -v "$src_dport	# OMR $username open router $src_dport port $protoi$")
-# 						[ "$username" = "openmptcprouter" ] && vpsfwlist=$(echo "$vpsfwlist" | grep -v "$src_dport	# OMR open router $src_dport port $protoi$")
-# 					else
-# 						vpsfwlist=$(echo "$vpsfwlist" | grep -v "$src_dport	# OMR $username redirect router $src_dport port $protoi$")
-# 						[ "$username" = "openmptcprouter" ] && vpsfwlist=$(echo "$vpsfwlist" | grep -v "$src_dport	# OMR redirect router $src_dport port $protoi$")
-# 					fi
-# 				else
-# 					comment=""
-# 					[ -n "$src_dip" ] && comment=" to $src_dip"
-# 					[ -n "$src_ip" ] && comment=" from $src_ip"
-# 					if [ "$target" = "ACCEPT" ]; then
-# 						vpsfwlist=$(echo "$vpsfwlist" | grep -v "# OMR $username open router $src_dport port ${protoi}${comment}$")
-# 						[ "$username" = "openmptcprouter" ] && vpsfwlist=$(echo "$vpsfwlist" | grep -v "# OMR open router $src_dport port ${protoi}${comment}$")
-# 					else
-# 						vpsfwlist=$(echo "$vpsfwlist" | grep -v "# OMR $username redirect router $src_dport port ${protoi}${comment}")
-# 						[ "$username" = "openmptcprouter" ] && vpsfwlist=$(echo "$vpsfwlist" | grep -v "# OMR redirect router $src_dport port ${protoi}${comment}$")
-# 					fi
-# 				fi
-# 			else
-# 				if [ "$src_dip" = "" ] && [ "$src_ip" = "" ]; then
-# 					if [ "$target" = "ACCEPT" ]; then
-# 						vpsfw6list=$(echo "$vpsfw6list" | grep -v "$src_dport	# OMR $username open router $src_dport port $protoi$")
-# 						[ "$username" = "openmptcprouter" ] && vpsfw6list=$(echo "$vpsfw6list" | grep -v "$src_dport	# OMR open router $src_dport port $protoi$")
-# 					else
-# 						vpsfw6list=$(echo "$vpsfw6list" | grep -v "$src_dport	# OMR $username redirect router $src_dport port $protoi$")
-# 						[ "$username" = "openmptcprouter" ] && vpsfw6list=$(echo "$vpsfw6list" | grep -v "$src_dport	# OMR redirect router $src_dport port $protoi$")
-# 					fi
-# 				else
-# 					[ -n "$src_dip" ] && comment=" to $src_dip"
-# 					[ -n "$src_ip" ] && comment=" from $src_ip"
-# 					if [ "$target" = "ACCEPT" ]; then
-# 						vpsfw6list=$(echo "$vpsfw6list" | grep -v "# OMR $username open router $src_dport port ${protoi}${comment}$")
-# 						[ "$username" = "openmptcprouter" ] && vpsfw6list=$(echo "$vpsfw6list" | grep -v "# OMR open router $src_dport port ${protoi}${comment}$")
-# 					else
-# 						vpsfw6list=$(echo "$vpsfw6list" | grep -v "# OMR $username redirect router $src_dport port ${protoi}${comment}$")
-# 						[ "$username" = "openmptcprouter" ] && vpsfw6list=$(echo "$vpsfw6list" | grep -v "# OMR redirect router $src_dport port ${protoi}${comment}$")
-# 					fi
-# 				fi
-# 			fi
-
-# 		done
-# 	}
-# }
-
-# _vps_firewall_close_port() {
-# 	[ -n "$vpsfwlist" ] && {
-# 		echo "$vpsfwlist" | while read -r line; do
-# 			[ -n "$line" ] && {
-# 				type=$(echo $line | awk '{print $1}' | tr -d "\n")
-# 				proto=$(echo $line | awk '{print $4}' | tr -d "\n")
-# 				src_dport=$(echo $line | awk '{print $5}' | tr -d "\n")
-# 				source_port=$(echo $line | awk '{print $6}' | tr -d "\n")
-# 				source_dip=$(echo $line | awk '{print $7}' | tr -d "\n")
-# 				comment=$(echo $line | awk -F' --- ' '{print $2}' | tr -d "\n")
-# 				[ "$source_dip" = "#" ] && source_dip=""
-# 				source_ip=$(echo $line | awk '{print $2}' | awk -F ":" '{print $2}' | tr -d "\n")
-# 				if [ "$source_port" = "-" ]; then
-# 					settings='{"name" : "router '$src_dport'","port" : "'$src_dport'","proto" : "'$proto'","fwtype" : "DNAT","source_dip": "'$source_dip'","source_ip": "'$source_ip'","comment" : "'$comment'"}'
-# 				elif [ "$source_ip" != "" ]; then
-# 					settings='{"name" : "router '$src_dport'","port" : "'$src_dport'","proto" : "'$proto'","fwtype" : "DNAT","source_ip": "'$source_ip'","comment" : "'$comment'"}'
-# 				else
-# 					settings='{"name" : "router '$src_dport'","port" : "'$src_dport'","proto" : "'$proto'","fwtype" : "DNAT","comment" : "'$comment'"}'
-# 				fi
-# 				result=$(_set_json "shorewallclose" "$settings")
-# 				[ "$type" = "ACCEPT" ] && {
-# 					destip=$(echo $comment | awk '{print $3}' | awk -F: '{print $1}')
-# 					destport=$(echo $comment | awk '{print $3}' | awk -F: '{print $2}')
-# 					settings='{"name" : "router '$src_dport'","port" : "'$src_dport'","proto" : "'$proto'","destip" : "'$destip'","destport": "'$destport'"}'
-# 					result=$(_set_json "v2rayunredirect" "$settings")
-# 					result=$(_set_json "xrayunredirect" "$settings")
-# 				}
-# 			}
-# 		done
-# 	}
-# 	[ -n "$vpsfw6list" ] && {
-# 		echo "$vpsfw6list" | while read -r line; do
-# 			[ -n "$line" ] && {
-# 				type=$(echo $line | awk '{print $1}' | tr -d "\n")
-# 				proto=$(echo $line | awk '{print $4}' | tr -d "\n")
-# 				src_dport=$(echo $line | awk '{print $5}' | tr -d "\n")
-# 				source_port=$(echo $line | awk '{print $6}' | tr -d "\n")
-# 				source_dip=$(echo $line | awk '{print $7}' | tr -d "\n")
-# 				comment=$(echo $line | awk -F' --- ' '{print $2}' | tr -d "\n")
-# 				[ "$source_dip" = "#" ] && source_dip=""
-# 				source_ip=$(echo $line | awk '{print $2}' | awk -F ":" '{print $2}' | tr -d "\n")
-# 				if [ "$source_port" = "-" ]; then
-# 					settings='{"name" : "router '$src_dport'","port" : "'$src_dport'","proto" : "'$proto'","fwtype" : "DNAT","ipproto" : "ipv6","source_dip": "'$source_dip'","source_ip": "'$source_ip'","comment" : "'$comment'"}'
-# 				elif [ "$source_ip" != "" ]; then
-# 					settings='{"name" : "router '$src_dport'","port" : "'$src_dport'","proto" : "'$proto'","fwtype" : "DNAT","ipproto" : "ipv6","source_dip": "'$source_dip'","source_ip": "'$source_ip'","comment" : "'$comment'"}'
-# 				else
-# 					settings='{"name" : "router '$src_dport'","port" : "'$src_dport'","proto" : "'$proto'","fwtype" : "DNAT","ipproto" : "ipv6","comment" : "'$comment'"}'
-# 				fi
-# 				result=$(_set_json "shorewallclose" "$settings")
-# 				[ "$type" = "ACCEPT" ] && {
-# 					settings='{"name" : "router '$src_dport'","port" : "'$src_dport'","proto" : "'$proto'","comment" : "'$comment'"}'
-# 					result=$(_set_json "v2rayunredirect" "$settings")
-# 					result=$(_set_json "xrayunredirect" "$settings")
-# 				}
-# 			}
-# 		done
-# 	}
-# }
-
-# 同步本地和VPS防火墙端口规则
-# 先修正本机 fw3/iptables 的 VPN 规则，再登录 VPS 拉取当前端口策略，与本地 firewall 配置对齐，最后清理 VPS 多余旧规则并把“待同步”标志清零
-# _set_vps_firewall() {
-	
-# 	logger -t "OMR-VPS" "<$FUNCNAME>..."
-
-# 	# 打印当前fw3规则，筛选出含vpn且带目标地址(-d)的规则,按行读取每条规则到变量c
-# 	fw3 -q print | grep 'vpn.* -d' |
-# 	while IFS=$"\n" read -r c; do
-# 		# 先把原规则改成删除规则并执行（删除旧规则)
-# 		eval $(echo $c | sed 's/iptables/iptables -w/' | sed 's/-A/-D/') 2>&1 >/dev/null
-# 		# 从规则中提取-d后的公网IP
-# 		publicip=$(echo $c | awk -F'-d' '{print $2}' | cut -d '/' -f1 | sed 's/ //g')
-# 		# 找到与该公网IP对应的GRE接口名和IP
-# 		[ -n "$publicip" ] && {
-# 			greintf=$(uci show network | grep "Tunnel for $publicip" | cut -d '.' -f2 | tr -d "\n")
-# 			[ -n "$greintf" ] && greip=$(uci -q get network.${greintf}.ipaddr)
-# 		}
-# 		# 没有找到GRE IP,新的规则去除-d和-s限制
-# 		if [ -z "$greip" ]; then
-# 			newrule=$(echo $c | sed 's/iptables/iptables -w/' | sed -E -e 's/ -d ([^ ])*//' -e 's/ -s ([^ ])*//')
-# 		# 找到了GRE IP,把目标地址改为GRE网段
-# 		else
-# 			newrule=$(echo $c | sed 's/iptables/iptables -w/' | sed -E -e "s/ -d ([^ ])*/ -d ${greip}\/255.255.255.252/" -e 's/ -s ([^ ])*//')
-# 		fi
-# 		# 尝试删除可能存在的同名新规则,避免重复
-# 		eval $(echo $newrule | sed 's/-A/-D/') || true
-# 		# 添加新规则
-# 		eval $newrule
-# 	done
-
-# 	# 读取函数参数1：指定要处理的server section名
-# 	fwservername=$1
-# 	# 如果传了参数，同步到全局servername
-# 	[ -n "$fwservername" ] && servername=$fwservername
-# 	# 如果没传参数，使用现有servername
-# 	[ -z "$fwservername" ] && fwservername=$servername
-# 	# 配置禁止防火墙重定向则直接退出
-# 	[ "$(uci -q get openmptcprouter.${fwservername}.nofwredirect)" = "1" ] && logger -t "OMR-VPS" "<$FUNCNAME> ${fwservername} nofwredirect! return now..." && return
-# 	[ -z "$(uci -q get openmptcprouter.${fwservername}.username)" ] && logger -t "OMR-VPS" "<$FUNCNAME> ${fwservername} has no username! return now..."  && return
-# 	[ -z "$(uci -q get openmptcprouter.${fwservername}.password)" ] && logger -t "OMR-VPS" "<$FUNCNAME> ${fwservername} has no password! return now..." && return
-# 	[ -z "$(uci -q get openmptcprouter.${fwservername}.port)" ] && logger -t "OMR-VPS" "<$FUNCNAME> ${fwservername} has no port! return now..." && return
-	
-# 	# 清空token，重新登录
-# 	# 为了保证接下来同步防火墙规则这一关键动作的 可靠性 ，不复用可能过期的状态，而是选择每次都重新建立认证会话
-# 	token=""
-# 	vps_config=""
-# 	_login
-# 	[ -z "$token" ] && {
-# 		[ "$(logread | tail -n 3 | grep -c 'vps token')" -lt 3 ] && logger -t "OMR-VPS" "<$FUNCNAME> Can't get ${fwservername} token, try later"
-# 		uci -q batch <<-EOF >/dev/null
-# 			set openmptcprouter.${fwservername}.admin_error=1
-# 		EOF
-# 		return
-# 	}
-
-# 	# 读取用户名，后续匹配注释规则时用
-# 	username="$(uci -q get openmptcprouter.${fwservername}.username)"
-# 	# 组装请求：查询VPS上“redirect router”规则
-# 	settings='{"name" : "redirect router"}'
-# 	# 请求VPS防火墙规则列表
-# 	fw_list=$(_set_json "shorewalllist" "$settings")
-# 	# 请求失败则退出
-# 	[ -z "$fw_list" ] && logger -t "OMR-VPS" "<$FUNCNAME> Can't get IPv4 shorewalllist redirect router from VPS! return now..." && return
-# 	# 解析并清理空行（IPv4重定向规则）
-# 	vpsfwlist=$(echo $fw_list | jsonfilter -q -e '@.list[*]' | sed '/^[[:space:]]*$/d')
-# 	# 查询“open router”规则
-# 	settings='{"name" : "open router"}'
-# 	# 请求列表
-# 	fw_list=$(_set_json "shorewalllist" "$settings")
-# 	[ -z "$fw_list" ] && logger -t "OMR-VPS" "<$FUNCNAME> Can't get IPv4 shorewalllist open router from VPS! return now..." && return
-# 	# 如果已有redirect列表, 追加open列表
-# 	if [ -n "$vpsfwlist" ]; then
-# 		vpsfwlist="${vpsfwlist}"$'\n'"$(echo $fw_list | jsonfilter -q -e '@.list[*]' | sed '/^[[:space:]]*$/d')"
-# 	# 没有redirect列表, 直接重新赋值
-# 	else
-# 		vpsfwlist="$(echo $fw_list | jsonfilter -q -e '@.list[*]' | sed '/^[[:space:]]*$/d')"
-# 	fi
-# 	# 查询IPv6 redirect规则
-# 	settings='{"name" : "redirect router","ipproto" : "ipv6"}'
-# 	fw6_list=$(_set_json "shorewalllist" "$settings")
-# 	# 失败退出
-# 	[ -z "$fw6_list" ] && logger -t "OMR-VPS" "<$FUNCNAME> Can't get IPv6 shorewalllist redirect router from VPS! return now..." && return
-# 	# 解析IPv6 redirect列表
-# 	vpsfw6list=$(echo $fw6_list | jsonfilter -q -e '@.list[*]' | sed '/^[[:space:]]*$/d')
-# 	# 查询IPv6 open规则
-# 	settings='{"name" : "open router","ipproto" : "ipv6"}'
-# 	# 请求IPv6 open列表
-# 	fw6_list=$(_set_json "shorewalllist" "$settings")
-# 	# 失败退出
-# 	[ -z "$fw6_list" ] && logger -t "OMR-VPS" "<$FUNCNAME> Can't get IPv6 shorewalllist open router from VPS! return now..." && return
-# 	# 若已有IPv6 redirect列表, 追加IPv6 open列表
-# 	if [ -n "$vpsfw6list" ]; then
-# 		vpsfw6list="$vpsfw6list\n$(echo $fw6_list | jsonfilter -q -e '@.list[*]' | sed '/^[[:space:]]*$/d')"
-# 	# 没有IPv6 redirect列表, 直接重新赋值
-# 	else
-# 		vpsfw6list="$(echo $fw6_list | jsonfilter -q -e '@.list[*]' | sed '/^[[:space:]]*$/d')"
-# 	fi
-# 	# /etc/config/firewall
-# 	config_load firewall
-# 	# 遍历redirect段：确保VPS有对应规则，或同步创建
-# 	config_foreach _vps_firewall_redirect_port redirect
-# 	# 遍历rule段：同样进行同步
-# 	config_foreach _vps_firewall_redirect_port rule
-# 	# 若VPS仍有未匹配的旧规则（IPv4/IPv6任一非空）, 调用清理函数，删除VPS遗留规则
-# 	[ -n "$vpsfwlist" ] || [ -n "$vpsfw6list" ] && {
-# 		logger -t "OMR-VPS" "<$FUNCNAME> Remove old firewall rules"
-# 		_vps_firewall_close_port
-# 	}
-# 	# 回写状态：防火墙同步动作完成
-# 	uci -q batch <<-EOF >/dev/null
-# 		set openmptcprouter.${fwservername}.set_firewall=0
-# 		commit openmptcprouter
-# 	EOF
-# }
-
-# set_vps_firewall() {
-# 	local server_opt=$2
-# 	if [ -n "$server_opt" ]; then
-# 		_set_vps_firewall $server_opt
-# 	else
-# 		config_load openmptcprouter
-# 		config_foreach _set_vps_firewall server
-# 	fi
-# }
 
 _set_openvpn_server() {
 	local option=$2
@@ -1009,7 +641,7 @@ _set_config_from_vps() {
 	mqvpn_key="$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.key')"
 	mqvpn_port="$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.port')"
 	[ -z "$mqvpn_port" ] && mqvpn_port="65443"
-	# mqvpn.server.port 是用户意图(由 _set_mqvpn_vps 推送到 VPS): 只有本地没设时才用 VPS 的值回填
+	# mqvpn.server.port 是用户意图(当前 _set_mqvpn_vps 只拉不推): 只有本地没设时才用 VPS 的值回填
 	[ -n "$(uci -q get mqvpn.server.port)" ] && mqvpn_port="$(uci -q get mqvpn.server.port)"
 	mqvpn_cc="$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.cc')"
 	mqvpn_scheduler="$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.scheduler')"
@@ -1356,22 +988,19 @@ _get_token() {
 	echo "$server:$serverport:$token"
 }
 
-token() {
-	config_load openmptcprouter
-	config_foreach _get_token server
-}
-
-# 工作模式: 单一状态机入口, 由 mode_manager.sh 串行完成"先归零再搭建"
-# 目标模式由 mode_manager 在拿到锁之后再读, 避免并发切换时按旧值生效
+# 工作模式: 单一状态机入口
 work_mode_init() {
-	logger -t "OMR-VPS" "<$FUNCNAME> desired mode: $(uci -q get global.global.mode)"
+	
+	logger -t "OMR-VPS" "<$FUNCNAME> mode: $(uci -q get global.global.mode)"
 
 	[ -f /usr/lib/openmptcprouter-vps/mode_manager.sh ] || {
 		logger -t "OMR-VPS" "<$FUNCNAME> mode_manager.sh not found!"
 		return
 	}
+
 	. /usr/lib/openmptcprouter-vps/mode_manager.sh
-	omr_mode_apply
+	
+	mode_apply
 }
 
 # 序列号管理, 使用CPU序列号作为整机序列号
@@ -1400,23 +1029,12 @@ start_service() {
 
 	# 工作模式管理: 单卡模式 / 聚合模式 / 负载均衡模式
 	work_mode_init
-
-	# 系统启动时自动恢复备份的 overlay 层软件包([s]ysupgrade写法避免grep匹配到自身)
-	if ! ps w | grep -q '[s]ysupgrade'; then
-		logger -t "OMR-VPS" "<$FUNCNAME> Restart /etc/init.d/sysupgrade..."
-		/etc/init.d/sysupgrade restart
-	fi
 }
 
-# 服务触发器，当相关服务或配置发生变化时，OpenMPTCPRouter的VPS组件能够适当地响应
 service_triggers() {
-	# 当如下服务发生reload时, 会自动触发当前服务的reload
 	procd_add_reload_trigger openvpn mqvpn
 }
 
-# 模式切换只由 start_service -> work_mode_init 完成。
-# 若不做这个空实现, rc.common 会把 reload 回退成 start, 导致 uci commit openvpn/mqvpn
-# 触发整个模式流程重入(拆掉刚建好的规则/路由)
 reload_service() {
 	logger -t "OMR-VPS" "<$FUNCNAME> reload ignored, mode is applied on start"
 	return 0

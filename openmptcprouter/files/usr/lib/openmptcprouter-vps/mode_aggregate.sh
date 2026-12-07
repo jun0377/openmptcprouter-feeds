@@ -131,18 +131,18 @@ _set_mqvpn_vps() {
 
 	# 检查端口号是否为空
 	local port="$(uci -q get mqvpn.server.port)"
-	[ -z "$port" ] && logger -t "OMR-VPS" "<$FUNCNAME> mqvpn.server.port is empty, wait for next time..." && echo 1 && return
+	[ -z "$port" ] && logger -t "OMR-VPS" "<$FUNCNAME> mqvpn.server.port is empty, wait for next time..." && return 0
 
 	# 从服务器检索配置
 	[ -z "$vps_config" ] && vps_config=$(_get_json "config?serial=${serial}")
-	[ -z "$vps_config" ] && logger -t "OMR-VPS" "<$FUNCNAME> vps_config is empty! return now..." && return
+	[ -z "$vps_config" ] && logger -t "OMR-VPS" "<$FUNCNAME> vps_config is empty! return now..." && return 1
 	
-	logger -t "OMR-VPS" "<$FUNCNAME> vps_config mqvpn: $(echo "$vps_config" | jsonfilter -q -e '@.mqvpn')"
+	logger -t "OMR-VPS" "<$FUNCNAME> vps mqvpn port:$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.port') scheduler:$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.scheduler') cc:$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.cc')"
 
 	# 从服务器检索到的端口号
 	local current_port="$(echo "$vps_config" | jsonfilter -q -e '@.mqvpn.port')"
 	logger -t "OMR-VPS" "<$FUNCNAME> local port:${port} vps port:${current_port}"
-	[ -z "$current_port" ] && logger -t "OMR-VPS" "<$FUNCNAME> vps mqvpn.port is empty, wait for next time..." && echo 1 && return
+	[ -z "$current_port" ] && logger -t "OMR-VPS" "<$FUNCNAME> vps mqvpn.port is empty, wait for next time..." && return 0
 	
 	# 本地key
 	local key="$(uci -q get mqvpn.auth.key)"
@@ -152,7 +152,7 @@ _set_mqvpn_vps() {
 		key="$vps_key"
 		uci -q set mqvpn.auth.key="$key"
 	fi
-	[ -z "$key" ] && logger -t "OMR-VPS" "<$FUNCNAME> MQVPN key not set, return now..." && echo "MQVPN key not set" && return
+	[ -z "$key" ] && logger -t "OMR-VPS" "<$FUNCNAME> MQVPN key not set, return now..." && return 1
 	
 	# 调度策略
 	local scheduler="$(uci -q get mqvpn.multipath.scheduler)"
@@ -177,19 +177,18 @@ _set_mqvpn_vps() {
 	[ -z "$reinjection_mode" ] && reinjection_mode="default"
 
 	local settings='{"key": "'$key'", "port": '$port', "scheduler": "'$scheduler'", "cc": "'$cc'", "fec_enable": '$fec_enable', "fec_scheme": "'$fec_scheme'", "reinjection_control": '$reinjection_control', "reinjection_mode": "'$reinjection_mode'"}'
-	logger -t "OMR-VPS" "<$FUNCNAME> set VPS mqvpn:${settings}"
+	logger -t "OMR-VPS" "<$FUNCNAME> mqvpn local config (push disabled): port=${port} scheduler=${scheduler} cc=${cc} fec=${fec_enable}/${fec_scheme} reinjection=${reinjection_control}/${reinjection_mode}"
 
+	# 服务端未提供 mqvpn 推送接口，当前只拉不推；保留以下两行便于后续恢复。
 	# local result=$(_set_json "mqvpn" "$settings")
 	# logger -t "OMR-VPS" "<$FUNCNAME> result:${result}"
-
-	[ -n "$result" ] && uci -q set openmptcprouter.${servername}.get_config="1"
 
 	# 所有 mqvpn 配置(port/key 等)都更新完毕, 统一提交一次
 	[ -n "$(uci -q changes mqvpn)" ] && uci -q commit mqvpn
 
 	/etc/init.d/mqvpn restart >/dev/null 2>&1
 	
-	echo $result
+	return 0
 }
 
 _config_service() {
@@ -305,7 +304,10 @@ _config_service() {
 		mqvpn)
 			_stop_vpn openvpn
 			_stop_vpn selfvpn
-			[ -z "$(_set_mqvpn_vps)" ] && error=1 && logger -t "OMR-VPS" "<$FUNCNAME> _set_mqvpn_vps error!"
+			if ! _set_mqvpn_vps; then
+				error=1
+				logger -t "OMR-VPS" "<$FUNCNAME> _set_mqvpn_vps error!"
+			fi
 			;;
 		selfvpn)
 			_stop_vpn openvpn
