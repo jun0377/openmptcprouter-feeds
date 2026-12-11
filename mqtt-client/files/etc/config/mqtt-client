@@ -1,0 +1,31 @@
+config mqtt 'mqtt'
+	# 是否上报状态/遥测; 为 0 时只保持指令订阅, 不再上报
+	option enable '1'
+	# VPS 服务器 IP/域名, 用于通过管理接口自动拉取 MQTT 凭据; 未配置则不启动
+	option server_ip ''
+	# VPS 管理接口(web.py)端口, 例如 443
+	option server_port ''
+	# 管理接口账号; 密码始终由序列号通过 /passwd 自动获取
+	option api_user 'openmptcprouter'
+	# 是否允许自动从服务器拉取 CA 与账号密码
+	option bootstrap '1'
+	# VPS MQTT broker 地址; 留空时使用 server_ip, 且必须是服务端证书 SAN 中的域名或公网 IP
+	option host ''
+	# 设备入口端口, 服务器只对公网开放 TLS listener
+	option port '8883'
+	# 设备序列号(即 MQTT 用户名), 留空时自动读取 openmptcprouter.settings.serial
+	option sn ''
+	# 设备账号, 留空时使用 SN; 密码由服务器自动下发, 也可在此手工填写
+	option username ''
+	option password ''
+	# 是否使用 TLS, 服务器公网入口必须为 1
+	option tls '1'
+	# 服务端 CA 证书路径, 用于校验服务器证书
+	option ca_cert '/etc/mosquitto/certs/mqtt-ca.crt'
+	option tls_version 'tlsv1.2'
+	# 状态心跳周期(秒), 必须小于服务器 90 秒的在线超时
+	option interval '30'
+	# 遥测上报周期(秒), 服务器会原样入库, 不建议过小
+	option telemetry_interval '300'
+	# MQTT keepalive(秒), 服务器最大允许 120
+	option keepalive '60'

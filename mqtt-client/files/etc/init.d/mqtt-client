@@ -1,0 +1,81 @@
+#!/bin/sh /etc/rc.common
+#
+# OpenMPTCProuter MQTT client service
+#
+
+START=96
+
+USE_PROCD=1
+
+EXTRA_COMMANDS="interface_up cleanup"
+EXTRA_HELP="	interface_up	Start instance if it is not running
+	cleanup	Kill leftover mqtt-client/subscriber processes"
+
+PROG=/usr/bin/mqtt-client
+
+start_service() {
+	# 配置不完整时不启动实例, 避免 procd 反复重启和刷日志
+	if ! "$PROG" check; then
+		logger -t mqtt-client "configuration incomplete, service not started"
+		return 0
+	fi
+
+	procd_open_instance
+	procd_set_param command "$PROG" run
+	# 配置变化时由 procd 重启实例
+	procd_set_param file /etc/config/mqtt-client
+	# 进程意外退出时重新拉起: 3600 秒内最多重启 5 次, 间隔 5 秒
+	procd_set_param respawn 3600 5 5
+	procd_close_instance
+}
+
+# procd 中已无该服务时跳过后续的 ubus delete, 避免 "Command failed: Not found"
+stop_service() {
+	ubus call service list '{"name":"mqtt-client"}' 2>/dev/null | grep -q '"mqtt-client"' && return 0
+
+	# 服务对象已被删除(之前 stop 过), 只做说明; 真正的残留清理在 service_stopped
+	procd_kill() { return 0; }
+	logger -t mqtt-client "service not registered in procd, skip delete and clean leftovers"
+	echo "[mqtt-client] service is not registered in procd (already stopped); cleaning leftover processes"
+}
+
+# procd 只回收主进程, 停止后兜底清理心跳/管道/订阅等残留子进程
+service_stopped() {
+	local pid cmdline sn
+
+	sn=$(uci -q get mqtt-client.mqtt.sn)
+	[ -n "$sn" ] || sn=$(uci -q get openmptcprouter.settings.serial)
+
+	# ps w 的宽 132 列会截断 mosquitto_sub 的长命令行, 这里直接读 /proc
+	for pid in /proc/[0-9]*; do
+		pid=${pid#/proc/}
+		[ -r "/proc/$pid/cmdline" ] || continue
+		cmdline=$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline")
+		case "$cmdline" in
+			*"mqtt-client run"*)
+				kill "$pid" 2>/dev/null
+				;;
+			*mosquitto_sub*"-i ${sn}-agent"*)
+				kill "$pid" 2>/dev/null
+				;;
+		esac
+	done
+}
+
+# 手动清理残留进程, 不依赖 procd 是否还有服务对象
+cleanup() {
+	service_stopped
+}
+
+# 接口up事件: 实例不存在时才重新拉起
+interface_up() {
+	running || start
+}
+
+service_triggers() {
+	
+	procd_add_reload_trigger "mqtt-client"
+
+	# 接口UP时触发
+	procd_add_raw_trigger "interface.*.up" 3000 /etc/init.d/mqtt-client interface_up
+}

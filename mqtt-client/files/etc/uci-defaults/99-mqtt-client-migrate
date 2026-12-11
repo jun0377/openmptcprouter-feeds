@@ -1,0 +1,29 @@
+#!/bin/sh
+# 升级兼容:
+#   1. 旧配置只有 host, 补齐 server_ip/server_port
+#   2. 旧的 enabled 开关迁移为 enable
+[ -f /etc/config/mqtt-client ] || exit 0
+
+changed=0
+
+server_ip=$(uci -q get mqtt-client.mqtt.server_ip)
+if [ -z "$server_ip" ]; then
+	host=$(uci -q get mqtt-client.mqtt.host)
+	if [ -n "$host" ]; then
+		uci -q set mqtt-client.mqtt.server_ip="$host"
+		uci -q set mqtt-client.mqtt.server_port='443'
+		changed=1
+		logger -t mqtt-client "migrated server_ip=${host} server_port=443 for mqtt bootstrap"
+	fi
+fi
+
+enable=$(uci -q get mqtt-client.mqtt.enable)
+if [ -z "$enable" ]; then
+	old_enabled=$(uci -q get mqtt-client.mqtt.enabled)
+	[ -n "$old_enabled" ] || old_enabled=1
+	uci -q set mqtt-client.mqtt.enable="$old_enabled"
+	changed=1
+fi
+
+[ "$changed" -eq 1 ] && uci -q commit mqtt-client
+exit 0
