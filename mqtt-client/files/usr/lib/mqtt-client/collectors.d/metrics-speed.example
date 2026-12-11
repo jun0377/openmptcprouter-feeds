@@ -1,0 +1,45 @@
+#!/bin/sh
+#
+# 采集器模板: 全接口收发速率(channel: metrics)
+#
+# 启用方法:
+#   cp metrics-speed.example speed
+#   chmod +x speed
+#   /etc/init.d/mqtt-client restart
+#
+# 说明: channel=metrics 的采集器按 interval 秒执行, 结果写入
+#       mrs/<SN>/metrics(QoS0), type 为脚本文件名(此处为 speed)。
+#       速率按两次采样的字节差和真实时间差计算, 需要保存上次状态。
+
+# channel: metrics
+# interval: 1
+# stateful: 1
+
+STATE=/tmp/mqtt-client.speed.state
+
+# 汇总除 lo 外所有接口的累计收发字节数
+set -- $(awk -F'[: ]+' '$1 != "lo" && NF >= 11 { rx += $2; tx += $10 } END { print rx + 0, tx + 0 }' /proc/net/dev 2>/dev/null)
+rx=${1:-0}
+tx=${2:-0}
+now=$(date +%s)
+
+prev_rx=""
+prev_tx=""
+prev_ts=""
+[ -f "$STATE" ] && read -r prev_rx prev_tx prev_ts < "$STATE"
+
+rx_bps=0
+tx_bps=0
+if [ -n "$prev_ts" ]; then
+	drx=$((rx - prev_rx))
+	dtx=$((tx - prev_tx))
+	dt=$((now - prev_ts))
+	[ "$drx" -ge 0 ] || drx=0
+	[ "$dtx" -ge 0 ] || dtx=0
+	[ "$dt" -gt 0 ] || dt=1
+	rx_bps=$((drx * 8 / dt))
+	tx_bps=$((dtx * 8 / dt))
+fi
+
+printf '%s %s %s\n' "$rx" "$tx" "$now" > "$STATE"
+printf '{"speed":{"rx_bps":%s,"tx_bps":%s}}\n' "$rx_bps" "$tx_bps"

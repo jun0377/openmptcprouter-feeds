@@ -25,7 +25,9 @@ config mqtt 'mqtt'
 	option tls_version 'tlsv1.2'
 	# 状态心跳周期(秒), 必须小于服务器 90 秒的在线超时
 	option interval '30'
-	# 遥测上报周期(秒), 服务器会原样入库, 不建议过小
-	option telemetry_interval '300'
+	# 高频指标通道开关, 采集器目录为 /usr/lib/mqtt-client/collectors.d
+	option metrics_enable '1'
+	# 指标 spool 文件上限(KB), 超过后丢弃旧样本
+	option metrics_spool_kb '64'
 	# MQTT keepalive(秒), 服务器最大允许 120
 	option keepalive '60'

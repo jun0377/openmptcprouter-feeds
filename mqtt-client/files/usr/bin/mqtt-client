@@ -2,9 +2,9 @@
 #
 # OpenMPTCProuter MQTT client
 #
-# 上报设备状态/遥测, 订阅服务端指令并回传 ack。
+# 上报设备静态信息/状态/高频指标, 订阅服务端指令并回传 ack。
 # 主题约定(与服务端 webapi/mqtt.py 保持一致):
-#   上报: mrs/<SN>/status, mrs/<SN>/telemetry, mrs/<SN>/ack
+#   上报: mrs/<SN>/info, mrs/<SN>/status, mrs/<SN>/metrics, mrs/<SN>/ack
 #   订阅: mrs/<SN>/cmd
 #
 
@@ -22,6 +22,9 @@ LOG_FILE_OLD=/var/log/mqtt.log.1
 LOG_MAX_BYTES=1048576
 # 运行状态(键值对), 供管理界面读取
 STATE_FILE=/tmp/mqtt-client.state
+# 采集器目录与高频指标 spool 文件
+COLLECTORS_DIR=/usr/lib/mqtt-client/collectors.d
+METRICS_SPOOL=/tmp/mqtt-client.metrics
 
 # 写日志到 /var/log/mqtt.log, 超过 1MB 时轮转一次并从头覆写
 log() {
@@ -91,8 +94,9 @@ load_config() {
 	config_get TLS_VERSION mqtt tls_version tlsv1.2
 	# 心跳/状态上报周期(秒)
 	config_get INTERVAL mqtt interval 30
-	# 遥测上报周期(秒)
-	config_get TELEMETRY_INTERVAL mqtt telemetry_interval 300
+	# 高频指标通道开关与 spool 上限(KB)
+	config_get_bool METRICS_ENABLE mqtt metrics_enable 1
+	config_get METRICS_SPOOL_KB mqtt metrics_spool_kb 64
 	# MQTT keepalive(秒), 服务器上限 120
 	config_get KEEPALIVE mqtt keepalive 60
 	# VPS 管理接口 IP/域名, 用于自动拉取 CA 和账号
@@ -114,8 +118,8 @@ load_config() {
 
 	PORT=$(normalize_uint "$PORT" 8883 1 65535)
 	INTERVAL=$(normalize_uint "$INTERVAL" 30 5 80)
-	TELEMETRY_INTERVAL=$(normalize_uint "$TELEMETRY_INTERVAL" 300 "$INTERVAL" 86400)
 	KEEPALIVE=$(normalize_uint "$KEEPALIVE" 60 10 120)
+	METRICS_SPOOL_KB=$(normalize_uint "$METRICS_SPOOL_KB" 64 16 4096)
 
 	case "$TLS_VERSION" in
 		tlsv1.1|tlsv1.2|tlsv1.3) ;;
@@ -193,12 +197,6 @@ validate_config() {
 		fi
 	fi
 	return 0
-}
-
-# 取默认路由使用的本机 IPv4 地址, 作为上报的 ip 字段
-detect_ip() {
-	ip -4 route get 1.1.1.1 2>/dev/null | \
-		awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}'
 }
 
 # HOST 为 IP 字面量(IPv4/IPv6)时无需 DNS 解析
@@ -363,59 +361,111 @@ pre() {
 	return 0
 }
 
-# 从 /etc/version 读取版本号、构建时间和 commit, 版本读不到时回退到 UCI 和 os-release
-detect_version() {
-	local file=/etc/version
-
-	VERSION=""
-	BUILD_TIMESTAMP=""
-	COMMIT=""
-
-	if [ -f "$file" ]; then
-		VERSION=$(jsonfilter -e '@.version' < "$file" 2>/dev/null)
-		BUILD_TIMESTAMP=$(jsonfilter -e '@.build_timestamp' < "$file" 2>/dev/null)
-		COMMIT=$(jsonfilter -e '@.commit' < "$file" 2>/dev/null)
-	fi
-	[ -n "$VERSION" ] || VERSION=$(uci -q get openmptcprouter.settings.version)
-	[ -n "$VERSION" ] || \
-		VERSION=$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)".*/\1/p' /etc/os-release 2>/dev/null | head -n 1)
-}
-
-# 生成 status 主题的在线状态 JSON 负载
-# status_payload <online> [full]: full=1 时附带版本等静态信息, 仅首次/重连后上报
+# 生成 status 主题的在线状态 JSON 负载, extra 为采集器拼接的字段
 status_payload() {
-	local online=$1 full=$2 body
+	local online=$1 extra=$2 body
 
 	body=$(printf '{"online":%s,"reporting":true' "$online")
-	if [ "$full" = "1" ]; then
-		body="$body,\"version\":\"$(json_escape "$VERSION")\""
-		[ -n "$BUILD_TIMESTAMP" ] && body="$body,\"build_timestamp\":\"$(json_escape "$BUILD_TIMESTAMP")\""
-		[ -n "$COMMIT" ] && body="$body,\"commit\":\"$(json_escape "$COMMIT")\""
+	[ -n "$extra" ] && body="$body,$extra"
+	printf '%s}' "$body"
+}
+
+# 生成 info 主题负载: 完全由 info 采集器提供, 平铺合并为单个 JSON 对象
+info_payload() {
+	local fields
+
+	fields=$(collect_flat "$INFO_LIST")
+	printf '{%s}' "$fields"
+}
+
+# 扫描采集器目录, 根据头部元数据生成三个列表
+# info/status 列表为每行一个路径, metrics 列表为每行 "<interval> <path>"
+scan_collectors() {
+	local f channel interval
+
+	INFO_LIST=""
+	STATUS_LIST=""
+	METRICS_LIST=""
+
+	for f in "$COLLECTORS_DIR"/*; do
+		[ -x "$f" ] || continue
+		channel=$(sed -n 's/^# *channel *: *//p' "$f" 2>/dev/null | head -n 1)
+		interval=$(sed -n 's/^# *interval *: *//p' "$f" 2>/dev/null | head -n 1)
+		case "$channel" in
+			info)
+				INFO_LIST="${INFO_LIST}${f}
+"
+				;;
+			status)
+				STATUS_LIST="${STATUS_LIST}${f}
+"
+				;;
+			metrics)
+				case "$interval" in
+					''|*[!0-9]*|0)
+						log "collector $(basename "$f"): invalid interval"
+						continue
+						;;
+				esac
+				METRICS_LIST="${METRICS_LIST}${interval} ${f}
+"
+				;;
+		esac
+	done
+}
+
+# 依次执行采集器列表, 平铺拼接各模块的 JSON 字段; 失败或非法 JSON 的采集器被跳过
+collect_flat() {
+	local list=$1 out="" frag inner path
+
+	[ -n "$list" ] || return 0
+	while IFS= read -r path; do
+		[ -n "$path" ] || continue
+		frag=$(timeout 2 "$path" 2>/dev/null)
+		# 采集器必须输出单行 JSON 对象, 换行会破坏单行约定
+		frag=$(printf '%s' "$frag" | tr -d '\r\n')
+		case "$frag" in
+			\{*) ;;
+			*) frag="" ;;
+		esac
+		[ "$frag" = "{}" ] && frag=""
+		if [ -n "$frag" ] && printf '%s' "$frag" | jsonfilter -e '@' >/dev/null 2>&1; then
+			inner=${frag#?}
+			inner=${inner%?}
+			[ -n "$inner" ] && out="${out}${out:+,}$inner"
+		else
+			log "collector $(basename "$path"): invalid output"
+		fi
+	done <<EOF
+$list
+EOF
+	printf '%s' "$out"
+}
+
+# 发布 info(retain), 失败按 5/10/30/60 秒退避重试直到成功
+publish_info() {
+	local payload delay=5
+
+	payload=$(info_payload)
+	if [ "$payload" = "{}" ]; then
+		log "info: no info collectors, skipped"
+		return 0
 	fi
-	[ -n "$IP" ] && body="$body,\"ip\":\"$(json_escape "$IP")\""
-	printf '%s}' "$body"
+	while :; do
+		if publish info "$TOPIC_PREFIX/$SN/info" "$payload" 1; then
+			log "info: published payload=$payload"
+			return 0
+		fi
+		log "info: publish failed, retry in ${delay}s"
+		sleep "$delay"
+		[ "$delay" -ge 60 ] || delay=$((delay * 2))
+	done
 }
 
-# 生成 telemetry 主题的遥测 JSON 负载, 包含版本、构建信息、IP 和运行时长
-telemetry_payload() {
-	local body uptime
-
-	uptime=$(cut -d. -f1 /proc/uptime 2>/dev/null)
-	case "$uptime" in
-		''|*[!0-9]*) uptime=0 ;;
-	esac
-	body=$(printf '{"version":"%s"' "$(json_escape "$VERSION")")
-	[ -n "$BUILD_TIMESTAMP" ] && body="$body,\"build_timestamp\":\"$(json_escape "$BUILD_TIMESTAMP")\""
-	[ -n "$COMMIT" ] && body="$body,\"commit\":\"$(json_escape "$COMMIT")\""
-	[ -n "$IP" ] && body="$body,\"ip\":\"$(json_escape "$IP")\""
-	body="$body,\"uptime\":$uptime"
-	printf '%s}' "$body"
-}
-
-# publish <客户端ID后缀> <主题> <负载>: 用独立 client id 发布一条 QoS 1 消息
+# publish <客户端ID后缀> <主题> <负载> [retain]: 用独立 client id 发布一条 QoS 1 消息
 # 失败时设置 PUB_ERR 供状态归类
 publish() {
-	local id=$1 topic=$2 payload=$3 rc err
+	local id=$1 topic=$2 payload=$3 retain=$4 rc err
 
 	PUB_ERR=""
 
@@ -424,11 +474,13 @@ publish() {
 			--cafile "$CA_CERT" --tls-version "$TLS_VERSION" \
 			-u "$USERNAME" -P "$PASSWORD" \
 			-i "$SN-$id" -q 1 -k "$KEEPALIVE" \
+			${retain:+-r} \
 			-t "$topic" -m "$payload" 2>&1)
 	else
 		err=$(timeout 10 mosquitto_pub -h "$HOST" -p "$PORT" \
 			-u "$USERNAME" -P "$PASSWORD" \
 			-i "$SN-$id" -q 1 -k "$KEEPALIVE" \
+			${retain:+-r} \
 			-t "$topic" -m "$payload" 2>&1)
 	fi
 	rc=$?
@@ -486,9 +538,9 @@ handle_command() {
 	esac
 }
 
-# 按周期上报 status/telemetry; 关闭上报时只发最小存活报文, 保持指令通道
+# 按周期上报 status; 关闭上报时只发最小存活报文, 保持指令通道
 heartbeat_loop() {
-	local count=0 every refresh_every linked=0 meta_sent=0 link_state enabled interval rep payload
+	local count=0 refresh_every linked=0 link_state enabled interval rep payload fields
 
 	while :; do
 		# 每轮重新读取上报开关与间隔, 修改后无需重启服务
@@ -496,21 +548,14 @@ heartbeat_loop() {
 		enabled=$(uci -q get mqtt-client.mqtt.enable)
 		[ -n "$enabled" ] || enabled=$(uci -q get mqtt-client.mqtt.enabled)
 		[ -n "$enabled" ] || enabled=1
-		every=$((TELEMETRY_INTERVAL / interval))
-		[ "$every" -ge 1 ] || every=1
 		refresh_every=$((3600 / interval))
 		[ "$refresh_every" -ge 1 ] || refresh_every=1
 		rep=0
 		[ "$enabled" = "1" ] && rep=1
 
-		IP=$(detect_ip)
 		if [ "$rep" -eq 1 ]; then
-			# 版本/构建信息只在首次或重连后上报一次
-			if [ "$meta_sent" -eq 0 ]; then
-				payload=$(status_payload true 1)
-			else
-				payload=$(status_payload true)
-			fi
+			fields=$(collect_flat "$STATUS_LIST")
+			payload=$(status_payload true "$fields")
 		else
 			payload='{"online":true,"reporting":false}'
 		fi
@@ -520,7 +565,6 @@ heartbeat_loop() {
 				log "connected to broker $HOST:$PORT as $USERNAME"
 				linked=1
 			fi
-			[ "$rep" -eq 1 ] && meta_sent=1
 			write_state connected 1 "$rep"
 			log "$payload"
 		else
@@ -530,18 +574,8 @@ heartbeat_loop() {
 				log "mqtt connection lost: $link_state"
 			fi
 			linked=0
-			meta_sent=0
 			write_state "$link_state" 0 "$rep"
 			log "publish failed ($link_state)"
-		fi
-
-		if [ "$rep" -eq 1 ] && [ $((count % every)) -eq 0 ]; then
-			payload=$(telemetry_payload)
-			if publish hb "$TOPIC_PREFIX/$SN/telemetry" "$payload"; then
-				log "$payload"
-			else
-				log "publish failed"
-			fi
 		fi
 
 		count=$((count + 1))
@@ -551,6 +585,110 @@ heartbeat_loop() {
 		fi
 		sleep "$interval"
 	done
+}
+
+# 高频指标调度: 每秒检查到期采集器, 结果追加到 spool, 不做任何网络操作
+metrics_scheduler() {
+	local tick=0 start_epoch interval path frag line size limit enabled fails
+
+	start_epoch=$(date +%s)
+	limit=$((METRICS_SPOOL_KB * 1024))
+	fails=0
+	: > "$METRICS_SPOOL"
+
+	while :; do
+		tick=$((tick + 1))
+		enabled=$(uci -q get mqtt-client.mqtt.enable)
+		[ -n "$enabled" ] || enabled=$(uci -q get mqtt-client.mqtt.enabled)
+		[ -n "$enabled" ] || enabled=1
+		if [ "$enabled" = "1" ]; then
+			while IFS=' ' read -r interval path; do
+				[ -n "$interval" ] && [ -n "$path" ] || continue
+				[ $((tick % interval)) -eq 0 ] || continue
+				frag=$(timeout 2 "$path" 2>/dev/null)
+				frag=$(printf '%s' "$frag" | tr -d '\r\n')
+				case "$frag" in
+					\{*) ;;
+					*) frag="" ;;
+				esac
+				if [ -n "$frag" ] && printf '%s' "$frag" | jsonfilter -e '@' >/dev/null 2>&1; then
+					line=$(printf '{"ts":%s,"type":"%s","data":%s}' \
+						"$((start_epoch + tick))" "$(basename "$path")" "$frag")
+					printf '%s\n' "$line" >> "$METRICS_SPOOL"
+				else
+					fails=$((fails + 1))
+					[ $((fails % 60)) -eq 1 ] && \
+						log "collector $(basename "$path"): invalid output (${fails} failures)"
+				fi
+			done <<EOF
+$METRICS_LIST
+EOF
+		fi
+
+		size=$(wc -c < "$METRICS_SPOOL" 2>/dev/null)
+		size=${size##* }
+		case "$size" in
+			''|*[!0-9]*) size=0 ;;
+		esac
+		if [ "$size" -gt "$limit" ]; then
+			: > "$METRICS_SPOOL"
+			log "metrics: spool exceeded ${METRICS_SPOOL_KB}KB, truncated"
+		fi
+		sleep 1
+	done
+}
+
+# 常连接发布 metrics: tail -F spool | mosquitto_pub -l, 退出后清空 spool 并重启
+metrics_publisher() {
+	while :; do
+		: > "$METRICS_SPOOL"
+		if [ "$TLS" -eq 1 ]; then
+			tail -F "$METRICS_SPOOL" 2>/dev/null | mosquitto_pub \
+				-h "$HOST" -p "$PORT" \
+				--cafile "$CA_CERT" --tls-version "$TLS_VERSION" \
+				-u "$USERNAME" -P "$PASSWORD" \
+				-i "$SN-metrics" -q 0 -k "$KEEPALIVE" \
+				-t "$TOPIC_PREFIX/$SN/metrics" -l
+		else
+			tail -F "$METRICS_SPOOL" 2>/dev/null | mosquitto_pub \
+				-h "$HOST" -p "$PORT" \
+				-u "$USERNAME" -P "$PASSWORD" \
+				-i "$SN-metrics" -q 0 -k "$KEEPALIVE" \
+				-t "$TOPIC_PREFIX/$SN/metrics" -l
+		fi
+		log "metrics: publisher exited, restarting in 5s"
+		sleep 5
+	done
+}
+
+# 结束 metrics 发布相关进程(tail/mosquitto_pub), 避免管道子进程残留
+kill_metrics_children() {
+	local pid cmdline
+
+	for pid in /proc/[0-9]*; do
+		pid=${pid#/proc/}
+		[ -r "/proc/$pid/cmdline" ] || continue
+		cmdline=$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline")
+		case "$cmdline" in
+			*mosquitto_pub*"-i ${SN}-metrics"*)
+				kill "$pid" 2>/dev/null
+				;;
+			*"tail -F ${METRICS_SPOOL}"*)
+				kill "$pid" 2>/dev/null
+				;;
+		esac
+	done
+}
+
+# 回收本进程派生的所有子进程并清理临时文件
+kill_children() {
+	[ -n "$HB_PID" ] && kill "$HB_PID" 2>/dev/null
+	[ -n "$INFO_PID" ] && kill "$INFO_PID" 2>/dev/null
+	[ -n "$METRICS_PID" ] && kill "$METRICS_PID" 2>/dev/null
+	[ -n "$PUB_PID" ] && kill "$PUB_PID" 2>/dev/null
+	kill_subscriber
+	kill_metrics_children
+	rm -f "$METRICS_SPOOL"
 }
 
 # 前台订阅 cmd 主题, 注册离线遗嘱并逐条处理收到的指令
@@ -629,19 +767,36 @@ run() {
 
 	write_state connecting 0 0
 
-	detect_version
-
 	validate_config || exit 1
 
 	log "starting: broker=$HOST:$PORT sn=$SN tls=$TLS interval=${INTERVAL}s"
 
-	IP=$(detect_ip)
+	# 采集器只在启动时扫描一次, 新增采集器需重启服务生效
+	scan_collectors
+
+	HB_PID=""
+	INFO_PID=""
+	METRICS_PID=""
+	PUB_PID=""
+
+	# info 为 retained 静态信息, 后台重试直到成功, 不阻塞心跳
+	publish_info &
+	INFO_PID=$!
 
 	heartbeat_loop &
 	HB_PID=$!
-	# 正常退出与被 procd 停止时都回收心跳与订阅子进程, 避免残留成孤儿
-	trap 'kill "$HB_PID" 2>/dev/null; kill_subscriber' EXIT
-	trap 'kill "$HB_PID" 2>/dev/null; kill_subscriber; exit 0' TERM INT
+
+	# 高频指标: 常连接发布器 + 1s 调度器(无 metrics 采集器时不建立连接)
+	if [ "$METRICS_ENABLE" -eq 1 ] && [ -n "$METRICS_LIST" ]; then
+		metrics_publisher &
+		PUB_PID=$!
+		metrics_scheduler &
+		METRICS_PID=$!
+	fi
+
+	# 正常退出与被 procd 停止时都回收全部子进程, 避免残留成孤儿
+	trap 'kill_children' EXIT
+	trap 'kill_children; exit 0' TERM INT
 
 	listen_commands
 
@@ -649,8 +804,7 @@ run() {
 	write_state failed 0 0
 	log "command subscription ended, waiting for restart"
 
-	# 订阅进程退出后由 procd 重启, 先回收心跳子进程
-	kill "$HB_PID" 2>/dev/null
+	kill_children
 	wait "$HB_PID" 2>/dev/null
 }
 

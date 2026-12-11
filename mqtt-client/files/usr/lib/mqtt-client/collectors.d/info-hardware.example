@@ -1,0 +1,27 @@
+#!/bin/sh
+#
+# 采集器模板: 设备硬件信息(channel: info)
+#
+# 启用方法:
+#   cp info-hardware.example info-hardware
+#   chmod +x info-hardware
+#   /etc/init.d/mqtt-client restart
+#
+# 说明: channel=info 的采集器只在开机/重连后执行一次, 结果随 retained 的
+#       mrs/<SN>/info 上报; 输出必须是单行 JSON 对象, 顶层键建议唯一。
+
+# channel: info
+# interval: 0
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+model=$(cat /tmp/sysinfo/model 2>/dev/null)
+if [ -z "$model" ]; then
+	model=$(sed -n 's/^Model[[:space:]]*: //p' /proc/cpuinfo 2>/dev/null | head -n 1)
+fi
+board=$(cat /tmp/sysinfo/board_name 2>/dev/null)
+
+printf '{"hardware":{"model":"%s","board":"%s"}}\n' \
+	"$(escape "$model")" "$(escape "$board")"

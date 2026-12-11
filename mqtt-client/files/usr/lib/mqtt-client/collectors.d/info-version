@@ -1,0 +1,30 @@
+#!/bin/sh
+#
+# 采集器: 固件版本信息(channel: info)
+#
+# 输出平铺字段, 随 retained 的 mrs/<SN>/info 一次性上报。
+# 版本来源优先级: /etc/version -> UCI openmptcprouter.settings.version -> /etc/os-release
+
+# channel: info
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+version=""
+build_timestamp=""
+commit=""
+
+if [ -f /etc/version ]; then
+	version=$(jsonfilter -e '@.version' < /etc/version 2>/dev/null)
+	build_timestamp=$(jsonfilter -e '@.build_timestamp' < /etc/version 2>/dev/null)
+	commit=$(jsonfilter -e '@.commit' < /etc/version 2>/dev/null)
+fi
+[ -n "$version" ] || version=$(uci -q get openmptcprouter.settings.version)
+[ -n "$version" ] || \
+	version=$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)".*/\1/p' /etc/os-release 2>/dev/null | head -n 1)
+
+printf '{"version":"%s"' "$(escape "$version")"
+[ -n "$build_timestamp" ] && printf ',"build_timestamp":"%s"' "$(escape "$build_timestamp")"
+[ -n "$commit" ] && printf ',"commit":"%s"' "$(escape "$commit")"
+printf '}\n'

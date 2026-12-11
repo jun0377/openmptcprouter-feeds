@@ -1,0 +1,20 @@
+#!/bin/sh
+#
+# 采集器模板: WAN 默认路由数量(channel: status)
+#
+# 启用方法:
+#   cp status-wan.example status-wan
+#   chmod +x status-wan
+#   /etc/init.d/mqtt-client restart
+#
+# 说明: channel=status 的采集器随每次 status 心跳执行(默认 30 秒),
+#       结果合并进 status 的 "modules" 字段, 以 QoS1 上报。
+
+# channel: status
+
+routes=$(ip -4 route 2>/dev/null | grep -c '^default')
+case "$routes" in
+	''|*[!0-9]*) routes=0 ;;
+esac
+
+printf '{"wan":{"default_routes":%s}}\n' "$routes"

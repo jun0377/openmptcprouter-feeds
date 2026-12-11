@@ -24,9 +24,9 @@ define Package/$(PKG_NAME)
 endef
 
 define Package/$(PKG_NAME)/description
-  MQTT client for OpenMPTCProuter. Reports device status and telemetry to
-  the VPS MQTT broker, subscribes to command topics from the admin backend
-  and publishes acknowledgement messages.
+  MQTT client for OpenMPTCProuter. Reports device info, status and high
+  frequency metrics to the VPS MQTT broker, subscribes to command topics
+  from the admin backend and publishes acknowledgement messages.
 endef
 
 define Package/$(PKG_NAME)/conffiles
@@ -46,7 +46,13 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_BIN) ./files/etc/init.d/mqtt-client $(1)/etc/init.d/mqtt-client
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) ./files/usr/bin/mqtt-client $(1)/usr/bin/mqtt-client
-	# 预留 CA 证书目录, 便于直接拷贝服务端 mqtt-ca.crt
+	$(INSTALL_DIR) $(1)/usr/lib/mqtt-client/collectors.d
+	# 核心采集器: 版本信息、出口 IP、运行时长, 默认启用
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/info-version $(1)/usr/lib/mqtt-client/collectors.d/info-version
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/status-ip $(1)/usr/lib/mqtt-client/collectors.d/status-ip
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/status-uptime $(1)/usr/lib/mqtt-client/collectors.d/status-uptime
+	# 示例模板以 0644 安装, 默认不执行; 去掉 .example 并 chmod +x 后生效
+	$(INSTALL_DATA) ./files/usr/lib/mqtt-client/collectors.d/*.example $(1)/usr/lib/mqtt-client/collectors.d/
 	$(INSTALL_DIR) $(1)/etc/mosquitto/certs
 endef
 

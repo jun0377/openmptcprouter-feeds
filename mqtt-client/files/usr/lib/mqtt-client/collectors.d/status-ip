@@ -1,0 +1,16 @@
+#!/bin/sh
+#
+# 采集器: 设备出口 IPv4 地址(channel: status)
+#
+# 取默认路由使用的源地址, 随 status 心跳上报; 取不到时输出空对象, 会被内核跳过。
+
+# channel: status
+
+ip=$(ip -4 route get 1.1.1.1 2>/dev/null | \
+	awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+
+if [ -n "$ip" ]; then
+	printf '{"ip":"%s"}\n' "$ip"
+else
+	printf '{}\n'
+fi

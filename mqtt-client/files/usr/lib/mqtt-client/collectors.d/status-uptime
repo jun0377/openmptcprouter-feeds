@@ -1,0 +1,14 @@
+#!/bin/sh
+#
+# 采集器: 系统运行时长(channel: status)
+#
+# 秒级 uptime, 随 status 心跳上报。
+
+# channel: status
+
+uptime=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+case "$uptime" in
+	''|*[!0-9]*) uptime=0 ;;
+esac
+
+printf '{"uptime":%s}\n' "$uptime"

@@ -1,0 +1,16 @@
+#!/bin/sh
+#
+# 采集器模板: 系统负载(channel: metrics)
+#
+# 启用方法:
+#   cp metrics-load.example load
+#   chmod +x load
+#   /etc/init.d/mqtt-client restart
+#
+# 说明: 每 10 秒上报一次 1/5/15 分钟平均负载, type 为脚本文件名(此处为 load)。
+
+# channel: metrics
+# interval: 10
+
+set -- $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)
+printf '{"load":{"1m":%s,"5m":%s,"15m":%s}}\n' "${1:-0}" "${2:-0}" "${3:-0}"
