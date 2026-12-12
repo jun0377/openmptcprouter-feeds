@@ -4,8 +4,12 @@
 #
 # 上报设备静态信息/状态/高频指标, 订阅服务端指令并回传 ack。
 # 主题约定(与服务端 webapi/mqtt.py 保持一致):
-#   上报: mrs/<SN>/info, mrs/<SN>/status, mrs/<SN>/metrics, mrs/<SN>/ack
+#   上报: mrs/<SN>/info, mrs/<SN>/status, mrs/<SN>/metrics, mrs/<SN>/settings/<kind>/<name>, mrs/<SN>/ack
 #   订阅: mrs/<SN>/cmd
+#
+# info 为静态信息, settings 为配置类数据(均 retained), status/metrics 为运行数据。
+# 指令由 /usr/lib/mqtt-client/actions.d/<action> 脚本处理,
+# 新增指令只需新增脚本, 不必修改本文件。
 #
 
 . /lib/functions.sh
@@ -25,6 +29,10 @@ STATE_FILE=/tmp/mqtt-client.state
 # 采集器目录与高频指标 spool 文件
 COLLECTORS_DIR=/usr/lib/mqtt-client/collectors.d
 METRICS_SPOOL=/tmp/mqtt-client.metrics
+# 指令动作目录: 每个可执行脚本对应一个 action, 由 handle_command 分发
+ACTIONS_DIR=/usr/lib/mqtt-client/actions.d
+# 已处理指令 ID 的环形记录, 用于 QoS1 重投去重
+CMD_DEDUP_FILE=/tmp/mqtt-client.cmdid
 
 # 写日志到 /var/log/mqtt.log, 超过 1MB 时轮转一次并从头覆写
 log() {
@@ -378,14 +386,15 @@ info_payload() {
 	printf '{%s}' "$fields"
 }
 
-# 扫描采集器目录, 根据头部元数据生成三个列表
-# info/status 列表为每行一个路径, metrics 列表为每行 "<interval> <path>"
+# 扫描采集器目录, 根据头部元数据生成四个列表
+# info/status/settings 列表为每行一个路径, metrics 列表为每行 "<interval> <path>"
 scan_collectors() {
 	local f channel interval
 
 	INFO_LIST=""
 	STATUS_LIST=""
 	METRICS_LIST=""
+	SETTINGS_LIST=""
 
 	for f in "$COLLECTORS_DIR"/*; do
 		[ -x "$f" ] || continue
@@ -398,6 +407,10 @@ scan_collectors() {
 				;;
 			status)
 				STATUS_LIST="${STATUS_LIST}${f}
+"
+				;;
+			settings)
+				SETTINGS_LIST="${SETTINGS_LIST}${f}
 "
 				;;
 			metrics)
@@ -442,9 +455,9 @@ EOF
 	printf '%s' "$out"
 }
 
-# 发布 info(retain), 失败按 5/10/30/60 秒退避重试直到成功
+# 发布 info(retain); retries 为 0 时一直重试(服务启动阶段), 大于 0 时最多尝试该次数
 publish_info() {
-	local payload delay=5
+	local retries=${1:-0} attempts=0 payload delay=5
 
 	payload=$(info_payload)
 	if [ "$payload" = "{}" ]; then
@@ -453,12 +466,68 @@ publish_info() {
 	fi
 	while :; do
 		if publish info "$TOPIC_PREFIX/$SN/info" "$payload" 1; then
-			log "info: published payload=$payload"
+			log "$payload"
 			return 0
+		fi
+		attempts=$((attempts + 1))
+		if [ "$retries" -gt 0 ] && [ "$attempts" -ge "$retries" ]; then
+			log "info: publish failed after ${attempts} attempts"
+			return 1
 		fi
 		log "info: publish failed, retry in ${delay}s"
 		sleep "$delay"
 		[ "$delay" -ge 60 ] || delay=$((delay * 2))
+	done
+}
+
+# 采集 settings 采集器输出: 每行一个实体 JSON 对象(含 kind 与 name 字段)
+collect_settings() {
+	local path line
+
+	[ -n "$SETTINGS_LIST" ] || return 0
+	while IFS= read -r path; do
+		[ -n "$path" ] || continue
+		timeout 2 "$path" 2>/dev/null | while IFS= read -r line; do
+			case "$line" in
+				'{'*'}') printf '%s\n' "$line" ;;
+			esac
+		done
+	done <<EOF
+$SETTINGS_LIST
+EOF
+}
+
+# 发布配置类数据(retain): 每个实体单独一个主题 mrs/<SN>/settings/<kind>/<name>,
+# 内容未变化时按实体指纹跳过, 避免重复上报
+publish_settings() {
+	local line kind name topic cache digest
+
+	collect_settings | while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		kind=$(printf '%s' "$line" | jsonfilter -e '@.kind' 2>/dev/null)
+		name=$(printf '%s' "$line" | jsonfilter -e '@.name' 2>/dev/null)
+		[ -n "$kind" ] && [ -n "$name" ] || continue
+		# 主题只允许字母/数字/下划线/连字符, 顺带避免路径穿越
+		case "${kind}${name}" in
+			*[!A-Za-z0-9_-]*)
+				log "settings: invalid kind/name, skipped"
+				continue
+				;;
+		esac
+
+		topic="$TOPIC_PREFIX/$SN/settings/$kind/$name"
+		cache="/tmp/mqtt-client.settings.${kind}.${name}.md5"
+		digest=$(printf '%s' "$line" | md5sum 2>/dev/null | cut -d' ' -f1)
+		if [ -n "$digest" ] && [ "$digest" = "$(cat "$cache" 2>/dev/null)" ]; then
+			# 该实体内容没变, retained 里已是同一份配置, 不再重复上报
+			continue
+		fi
+		if publish settings "$topic" "$line" 1; then
+			[ -n "$digest" ] && printf '%s\n' "$digest" > "$cache"
+			log "$line"
+		else
+			log "settings: publish failed ($kind/$name)"
+		fi
 	done
 }
 
@@ -489,17 +558,27 @@ publish() {
 	return $rc
 }
 
-# 把指令执行结果回传到 ack 主题
+# 把指令执行结果回传到 ack 主题, error 为可选的错误码
 ack() {
-	local cmd_id=$1 result=$2
+	local cmd_id=$1 result=$2 error=$3 body
 
-	publish ack "$TOPIC_PREFIX/$SN/ack" \
-		"{\"cmd_id\":\"$(json_escape "$cmd_id")\",\"result\":\"$result\"}"
+	body="{\"cmd_id\":\"$(json_escape "$cmd_id")\",\"result\":\"$(json_escape "$result")\""
+	[ -n "$error" ] && body="$body,\"error\":\"$(json_escape "$error")\""
+	body="$body}"
+	publish ack "$TOPIC_PREFIX/$SN/ack" "$body"
 }
 
-# 解析并执行服务端下发的指令, 新增动作时在这里扩展
+# 读取动作脚本头部元数据: action_meta <文件> <键>
+action_meta() {
+	sed -n "s/^# *$2 *: *//p" "$1" 2>/dev/null | head -n 1
+}
+
+# 解析并执行服务端下发的指令。具体动作由 actions.d/<action> 脚本实现,
+# 新增指令只需新增脚本, 本函数无需修改; 动作头部可声明:
+#   # async: yes     异步执行, 立即 ack accepted
+#   # settings: yes  执行成功后刷新 retained settings
 handle_command() {
-	local msg=$1 cmd_id action ts now age
+	local msg=$1 cmd_id action ts now age params path timeout_s out rc result err
 
 	cmd_id=$(printf '%s' "$msg" | jsonfilter -e '@.cmd_id' 2>/dev/null)
 	action=$(printf '%s' "$msg" | jsonfilter -e '@.action' 2>/dev/null)
@@ -522,20 +601,96 @@ handle_command() {
 			;;
 	esac
 
-	log "received command payload=$msg"
+	# QoS1 可能重投, 同一条指令只执行一次
+	if grep -qxF "$cmd_id" "$CMD_DEDUP_FILE" 2>/dev/null; then
+		log "duplicate command $cmd_id ignored"
+		return 0
+	fi
+	printf '%s\n' "$cmd_id" >> "$CMD_DEDUP_FILE"
+	tail -n 64 "$CMD_DEDUP_FILE" > "${CMD_DEDUP_FILE}.tmp" 2>/dev/null && \
+		mv -f "${CMD_DEDUP_FILE}.tmp" "$CMD_DEDUP_FILE"
+
+	log "received: $msg"
+
+	# action 名只允许小写字母/数字/下划线/点/连字符, 顺带避免路径穿越
 	case "$action" in
-		reboot)
-			ack "$cmd_id" ok
-			( sleep 2; reboot ) &
-			;;
-		ping)
-			ack "$cmd_id" ok
-			;;
-		*)
-			log "unsupported action: $action"
-			ack "$cmd_id" unsupported
+		''|*[!a-z0-9_.-]*)
+			log "invalid action: $action"
+			ack "$cmd_id" unsupported invalid_action
+			return 0
 			;;
 	esac
+
+	path="$ACTIONS_DIR/$action"
+	if [ ! -x "$path" ]; then
+		log "unsupported action: $action"
+		ack "$cmd_id" unsupported unknown_action
+		return 0
+	fi
+
+	params=$(printf '%s' "$msg" | jsonfilter -e '@.params' 2>/dev/null)
+	case "$params" in
+		''|null) params='{}' ;;
+	esac
+
+	timeout_s=$(action_meta "$path" timeout)
+	case "$timeout_s" in
+		''|*[!0-9]*|0) timeout_s=10 ;;
+	esac
+
+	# 异步动作(如重启): 立即 ack accepted, 脚本在后台继续执行
+	if [ "$(action_meta "$path" async)" = "yes" ]; then
+		(
+			printf '%s' "$params" | \
+				MQTT_CMD_ID="$cmd_id" MQTT_SN="$SN" MQTT_ACTION="$action" MQTT_TS="$ts" \
+				"$path" >/dev/null 2>&1
+		) &
+		ack "$cmd_id" accepted
+		log "action $action accepted"
+		return 0
+	fi
+
+	out=$(printf '%s' "$params" | \
+		MQTT_CMD_ID="$cmd_id" MQTT_SN="$SN" MQTT_ACTION="$action" MQTT_TS="$ts" \
+		timeout "$timeout_s" "$path" 2>/dev/null)
+	rc=$?
+	# 脚本输出约定为单行 JSON
+	out=$(printf '%s' "$out" | tr -d '\r\n')
+
+	result=""
+	err=""
+	# 124 为 coreutils 风格超时退出码, 143 为 BusyBox 超时后收到 SIGTERM 的退出码
+	if [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ]; then
+		result=timeout
+		err=timeout
+	elif [ -n "$out" ]; then
+		result=$(printf '%s' "$out" | jsonfilter -e '@.result' 2>/dev/null)
+		err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
+	fi
+	case "$result" in
+		ok|failed|unsupported|accepted) ;;
+		'')
+			if [ "$rc" -eq 0 ]; then
+				result=ok
+			else
+				result=failed
+				err="exit_$rc"
+			fi
+			;;
+		*)
+			result=failed
+			err=invalid_result
+			;;
+	esac
+
+	ack "$cmd_id" "$result" "$err"
+	log "action $action result=$result${err:+ ($err)}"
+
+	# 配置类动作成功后立即刷新 retained settings(内容未变会自动跳过):
+	# 动作脚本只需在头部声明 "# settings: yes", 不必自己调用客户端
+	if [ "$result" = "ok" ] && [ "$(action_meta "$path" settings)" = "yes" ]; then
+		publish_settings
+	fi
 }
 
 # 按周期上报 status; 关闭上报时只发最小存活报文, 保持指令通道
@@ -579,6 +734,11 @@ heartbeat_loop() {
 		fi
 
 		count=$((count + 1))
+		# 配置类数据: retained, 内容未变化时 publish_settings 内部会跳过;
+		# 第一个周期跳过, 启动时已单独发布过一轮, 避免两个流程并发重复上报
+		if [ "$rep" -eq 1 ] && [ "$count" -gt 1 ]; then
+			publish_settings
+		fi
 		if [ "$BOOTSTRAP" -eq 1 ] && [ $((count % refresh_every)) -eq 0 ]; then
 			pre
 			[ "$?" -eq 2 ] && log "server credentials refreshed, they apply on next reconnect"
@@ -684,6 +844,7 @@ kill_metrics_children() {
 kill_children() {
 	[ -n "$HB_PID" ] && kill "$HB_PID" 2>/dev/null
 	[ -n "$INFO_PID" ] && kill "$INFO_PID" 2>/dev/null
+	[ -n "$SETTINGS_PID" ] && kill "$SETTINGS_PID" 2>/dev/null
 	[ -n "$METRICS_PID" ] && kill "$METRICS_PID" 2>/dev/null
 	[ -n "$PUB_PID" ] && kill "$PUB_PID" 2>/dev/null
 	kill_subscriber
@@ -776,12 +937,20 @@ run() {
 
 	HB_PID=""
 	INFO_PID=""
+	SETTINGS_PID=""
 	METRICS_PID=""
 	PUB_PID=""
 
 	# info 为 retained 静态信息, 后台重试直到成功, 不阻塞心跳
 	publish_info &
 	INFO_PID=$!
+
+	# 配置类数据 retained, 内容未变时 publish_settings 内部会跳过;
+	# 进程启动视为一次"重新同步": 清掉指纹缓存, 强制完整上报一轮,
+	# 避免 broker 丢失 retained 或客户端升级后服务端一直缺配置
+	rm -f /tmp/mqtt-client.settings.*.md5
+	publish_settings &
+	SETTINGS_PID=$!
 
 	heartbeat_loop &
 	HB_PID=$!
@@ -817,11 +986,24 @@ case "$1" in
 		load_config
 		pre
 		;;
+	publish-info)
+		# 供 actions.d 脚本在修改本地信息后立即刷新 retained info
+		load_config
+		validate_config || exit 1
+		publish_info 1
+		;;
+	publish-settings)
+		# 供配置变更后立即刷新 retained settings, 内容未变时不会重复发布
+		load_config
+		validate_config || exit 1
+		scan_collectors
+		publish_settings
+		;;
 	run)
 		run
 		;;
 	*)
-		echo "usage: $0 {check|pre|run}" >&2
+		echo "usage: $0 {check|pre|publish-info|publish-settings|run}" >&2
 		exit 1
 		;;
 esac

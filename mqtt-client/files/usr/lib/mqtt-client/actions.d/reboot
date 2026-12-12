@@ -1,0 +1,14 @@
+#!/bin/sh
+#
+# 动作: 重启设备(reboot)
+#
+# version: 1
+# async: yes
+# timeout: 30
+#
+# 异步动作: 分发器会立即 ack accepted, 这里延迟 2 秒再重启, 给 ack 留出时间。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+sleep 2
+reboot

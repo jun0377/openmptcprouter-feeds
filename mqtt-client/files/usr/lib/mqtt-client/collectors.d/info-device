@@ -1,0 +1,26 @@
+#!/bin/sh
+#
+# 采集器: 设备名称(channel: info)
+#
+# 取 /etc/config/global 中的 alias; 未设置时回退为设备序列号。
+# 输出平铺字段, 随 retained 的 mrs/<SN>/info 一次性上报。
+
+# channel: info
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+name=$(uci -q get global.global.alias)
+if [ -z "$name" ]; then
+	name=$(uci -q get mqtt-client.mqtt.sn)
+fi
+if [ -z "$name" ]; then
+	name=$(uci -q get openmptcprouter.settings.serial)
+fi
+
+if [ -n "$name" ]; then
+	printf '{"name":"%s"}\n' "$(escape "$name")"
+else
+	printf '{}\n'
+fi

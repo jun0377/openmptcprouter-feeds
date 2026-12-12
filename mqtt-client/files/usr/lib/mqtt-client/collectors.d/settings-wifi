@@ -1,0 +1,50 @@
+#!/bin/sh
+#
+# 采集器: 单个 WIFI 配置(channel: settings)
+#
+# 每行输出一个实体对象, 客户端按 mrs/<SN>/settings/wifi/<name> 单独 retained 上报;
+# 只读 /etc/config/wireless, 不查询运行时状态, 密钥只上报是否已配置。
+
+# channel: settings
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+flag() {
+	case "$1" in
+		1|true|on) printf '1' ;;
+		*) printf '0' ;;
+	esac
+}
+
+sections=$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=.*/\1/p' | sort -u)
+for section in $sections; do
+	[ "$(uci -q get "wireless.${section}")" = "wifi-iface" ] || continue
+
+	dev=$(uci -q get "wireless.${section}.device")
+	ssid=$(uci -q get "wireless.${section}.ssid")
+	mode=$(uci -q get "wireless.${section}.mode")
+	network=$(uci -q get "wireless.${section}.network")
+	encryption=$(uci -q get "wireless.${section}.encryption")
+	hidden=$(flag "$(uci -q get "wireless.${section}.hidden")")
+	disabled=$(flag "$(uci -q get "wireless.${section}.disabled")")
+
+	channel=""
+	hwmode=""
+	if [ -n "$dev" ]; then
+		channel=$(uci -q get "wireless.${dev}.channel")
+		hwmode=$(uci -q get "wireless.${dev}.hwmode")
+	fi
+
+	if [ -n "$(uci -q get "wireless.${section}.key")" ]; then
+		password_set=true
+	else
+		password_set=false
+	fi
+
+	printf '{"kind":"wifi","name":"%s","device":"%s","ssid":"%s","mode":"%s","network":"%s","encryption":"%s","hidden":%s,"disabled":%s,"channel":"%s","hwmode":"%s","password_set":%s}\n' \
+		"$(escape "$section")" "$(escape "$dev")" "$(escape "$ssid")" \
+		"$(escape "$mode")" "$(escape "$network")" "$(escape "$encryption")" \
+		"$hidden" "$disabled" "$(escape "$channel")" "$(escape "$hwmode")" "$password_set"
+done

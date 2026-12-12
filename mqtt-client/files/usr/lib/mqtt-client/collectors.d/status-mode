@@ -1,0 +1,20 @@
+#!/bin/sh
+#
+# 采集器: 工作模式(channel: status)
+#
+# 从 /etc/config/global 读取 mode(single/aggregate/balance),
+# 随 status 心跳上报, 模式切换后下一个周期即可在服务器看到。
+
+# channel: status
+
+mode=$(uci -q get global.global.mode)
+case "$mode" in
+	single|aggregate|balance) ;;
+	*) mode="" ;;
+esac
+
+if [ -n "$mode" ]; then
+	printf '{"mode":"%s"}\n' "$mode"
+else
+	printf '{}\n'
+fi

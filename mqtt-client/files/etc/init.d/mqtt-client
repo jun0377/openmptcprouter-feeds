@@ -72,9 +72,15 @@ interface_up() {
 	running || start
 }
 
+# 配置变更(uci commit sim/wireless)时只刷新一次配置上报, 不重启服务
+reload_service() {
+	"$PROG" publish-settings
+}
+
 service_triggers() {
 	
-	procd_add_reload_trigger "mqtt-client"
+	# sim/wireless 配置提交后立即刷新 retained settings
+	procd_add_reload_trigger "mqtt-client" "sim" "wireless"
 
 	# 接口UP时触发
 	procd_add_raw_trigger "interface.*.up" 3000 /etc/init.d/mqtt-client interface_up

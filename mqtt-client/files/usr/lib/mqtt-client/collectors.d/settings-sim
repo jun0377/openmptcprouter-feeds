@@ -1,0 +1,28 @@
+#!/bin/sh
+#
+# 采集器: 单个 SIM 链路配置(channel: settings)
+#
+# 每行输出一个实体对象, 客户端按 mrs/<SN>/settings/sim/<name> 单独 retained 上报;
+# 只上报 alias/enable/net/apn/auth/user/passwd, 内容未变化时客户端自动跳过。
+
+# channel: settings
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+sections=$(uci -q show sim 2>/dev/null | sed -n 's/^sim\.\(sim[0-9][0-9]*\)=.*/\1/p' | sort -u)
+for section in $sections; do
+	sim_alias=$(uci -q get "sim.${section}.alias")
+	enable=$(uci -q get "sim.${section}.enable")
+	net=$(uci -q get "sim.${section}.net")
+	apn=$(uci -q get "sim.${section}.apn")
+	auth=$(uci -q get "sim.${section}.auth")
+	sim_user=$(uci -q get "sim.${section}.user")
+	passwd=$(uci -q get "sim.${section}.passwd")
+
+	printf '{"kind":"sim","name":"%s","alias":"%s","enable":"%s","net":"%s","apn":"%s","auth":"%s","user":"%s","passwd":"%s"}\n' \
+		"$(escape "$section")" "$(escape "$sim_alias")" "$(escape "$enable")" \
+		"$(escape "$net")" "$(escape "$apn")" "$(escape "$auth")" \
+		"$(escape "$sim_user")" "$(escape "$passwd")"
+done

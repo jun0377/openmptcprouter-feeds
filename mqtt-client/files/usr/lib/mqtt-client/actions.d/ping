@@ -1,0 +1,10 @@
+#!/bin/sh
+#
+# 动作: 探活(ping)
+#
+# version: 1
+# timeout: 5
+#
+# stdin 为 params JSON, stdout 输出单行结果 JSON。
+
+printf '{"result":"ok"}\n'

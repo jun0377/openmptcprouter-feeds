@@ -1,0 +1,37 @@
+#!/bin/sh
+#
+# 动作: 修改设备名称(set_name)
+#
+# version: 1
+# params: name=string(1..64)
+# timeout: 10
+#
+# 名称与 collectors.d/info-device 使用同一来源: /etc/config/global 的 alias。
+# stdin 为 params JSON, 成功后立即刷新 retained info, 让服务端拿到新的上报名称。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() {
+	printf '{"result":"failed","error":"%s"}\n' "$1"
+	exit 1
+}
+
+params=$(cat)
+name=$(printf '%s' "$params" | jsonfilter -e '@.name' 2>/dev/null)
+[ -n "$name" ] || fail missing_name
+
+# 去掉首尾空白
+name=$(printf '%s' "$name" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+[ -n "$name" ] || fail empty_name
+# 服务端按 64 个字符限制, UTF-8 中文每字符最多 3 字节, 这里按字节放宽到 192
+[ "${#name}" -le 192 ] || fail name_too_long
+printf '%s' "$name" | grep -q '[[:cntrl:]]' && fail invalid_name
+
+uci -q set global.global.alias="$name" || fail uci_set_failed
+uci -q commit global || fail uci_commit_failed
+
+# 后台重发一次 retained info, 让服务端刷新上报名称; 失败不影响改名结果,
+# 下次重连或上线对账时还会再同步
+( /usr/bin/mqtt-client publish-info >/dev/null 2>&1 ) &
+
+printf '{"result":"ok"}\n'
