@@ -4,10 +4,12 @@
 #
 # 上报设备静态信息/状态/高频指标, 订阅服务端指令并回传 ack。
 # 主题约定(与服务端 webapi/mqtt.py 保持一致):
-#   上报: mrs/<SN>/info, mrs/<SN>/status, mrs/<SN>/metrics, mrs/<SN>/settings/<kind>/<name>, mrs/<SN>/ack
+#   上报: mrs/<SN>/info, mrs/<SN>/status, mrs/<SN>/status/<kind>/<name>,
+#         mrs/<SN>/metrics, mrs/<SN>/settings/<kind>/<name>, mrs/<SN>/ack
 #   订阅: mrs/<SN>/cmd
 #
-# info 为静态信息, settings 为配置类数据(均 retained), status/metrics 为运行数据。
+# info 为静态信息, settings 为配置类数据(均 retained);
+# status 为设备级运行数据, status/<kind>/<name> 为单条链路运行数据(均不 retained)。
 # 指令由 /usr/lib/mqtt-client/actions.d/<action> 脚本处理,
 # 新增指令只需新增脚本, 不必修改本文件。
 #
@@ -33,6 +35,13 @@ METRICS_SPOOL=/tmp/mqtt-client.metrics
 ACTIONS_DIR=/usr/lib/mqtt-client/actions.d
 # 已处理指令 ID 的环形记录, 用于 QoS1 重投去重
 CMD_DEDUP_FILE=/tmp/mqtt-client.cmdid
+# 服务器控制指令历史数据库(持久分区); 由 UCI mqtt-client.mqtt.cmd_db 覆盖, 置空关闭
+CMD_DB_DEFAULT=/opt/db/mqtt-commands.db
+# 命令历史保留条数与单条参数最大字节数
+CMD_DB_KEEP=100
+CMD_PARAM_MAX=512
+# 数据库初始化结果: 空=未尝试, 1=可用, -1=不可用
+CMD_DB_READY=""
 
 # 写日志到 /var/log/mqtt.log, 超过 1MB 时轮转一次并从头覆写
 log() {
@@ -80,6 +89,129 @@ json_escape() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# SQL 字符串转义: 单引号翻倍
+sql_escape() {
+	printf '%s' "$1" | sed "s/'/''/g"
+}
+
+# 密钥类参数脱敏: key/psk/secret/token 替换为 ***; passwd 属于普通配置, 原样记录
+redact_params() {
+	printf '%s' "$1" | sed -E 's/("(key|psk|secret|token)"[[:space:]]*:[[:space:]]*")[^"]*"/\1***"/g'
+}
+
+# 初始化命令历史数据库, 只在首次写入时执行; 失败则本进程内不再尝试
+cmd_db_init() {
+	local created=0 legacy=0
+
+	[ -n "$CMD_DB" ] || return 1
+	command -v sqlite3 >/dev/null 2>&1 || {
+		log "cmd-db: sqlite3 not found, history disabled"
+		return 1
+	}
+	mkdir -p "${CMD_DB%/*}" 2>/dev/null || {
+		log "cmd-db: cannot create ${CMD_DB%/*}, history disabled"
+		return 1
+	}
+	chmod 700 "${CMD_DB%/*}" 2>/dev/null
+	[ -f "$CMD_DB" ] || created=1
+
+	# 旧结构(无 stage 列)迁移: 已有记录统一视为 finished
+	if [ "$created" -eq 0 ] \
+		&& ! sqlite3 "$CMD_DB" "PRAGMA table_info(commands);" 2>/dev/null | grep -q '|stage|' \
+		&& sqlite3 "$CMD_DB" "SELECT 1 FROM sqlite_master WHERE type='table' AND name='commands';" 2>/dev/null | grep -q 1; then
+		legacy=1
+	fi
+
+	if [ "$legacy" -eq 1 ]; then
+		sqlite3 "$CMD_DB" <<-EOF >/dev/null 2>&1
+			DROP TABLE IF EXISTS commands_old;
+			ALTER TABLE commands RENAME TO commands_old;
+			CREATE TABLE commands (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				ts INTEGER NOT NULL,
+				cmd_id TEXT NOT NULL,
+				stage TEXT NOT NULL,
+				action TEXT NOT NULL,
+				params TEXT NOT NULL,
+				result TEXT NOT NULL,
+				error TEXT,
+				elapsed_ms INTEGER,
+				UNIQUE(cmd_id, stage)
+			);
+			INSERT INTO commands(ts, cmd_id, stage, action, params, result, error)
+			SELECT ts, cmd_id, 'finished', action, '', result, error FROM commands_old;
+			DROP TABLE commands_old;
+			CREATE INDEX IF NOT EXISTS idx_commands_ts ON commands(ts);
+		EOF
+		[ "$?" -eq 0 ] || log "cmd-db: migrate failed: $CMD_DB"
+	fi
+
+	sqlite3 "$CMD_DB" <<-EOF >/dev/null 2>&1
+		PRAGMA journal_mode=DELETE;
+		CREATE TABLE IF NOT EXISTS commands (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			ts INTEGER NOT NULL,
+			cmd_id TEXT NOT NULL,
+			stage TEXT NOT NULL,
+			action TEXT NOT NULL,
+			params TEXT NOT NULL,
+			result TEXT NOT NULL,
+			error TEXT,
+			elapsed_ms INTEGER,
+			UNIQUE(cmd_id, stage)
+		);
+		CREATE INDEX IF NOT EXISTS idx_commands_ts ON commands(ts);
+	EOF
+	[ "$?" -eq 0 ] || {
+		log "cmd-db: init failed: $CMD_DB"
+		return 1
+	}
+	[ "$created" -eq 1 ] && chmod 600 "$CMD_DB" 2>/dev/null
+	return 0
+}
+
+# 记录一条服务器控制指令; stage 为 received/finished,
+# 任何失败只记日志, 不影响指令执行与 ack
+record_command() {
+	local cmd_id=$1 stage=$2 action=$3 params=$4 result=$5 err=$6 elapsed=$7
+	local elapsed_sql
+
+	[ -n "$CMD_DB" ] || return 0
+	case "$CMD_DB_READY" in
+		1) ;;
+		-1) return 0 ;;
+		*)
+			cmd_db_init || {
+				CMD_DB_READY=-1
+				return 0
+			}
+			CMD_DB_READY=1
+			;;
+	esac
+
+	# 参数脱敏并限制长度, 以字符串形式保存, 避免二次解析
+	params=$(redact_params "$params")
+	if [ "${#params}" -gt "$CMD_PARAM_MAX" ]; then
+		params=$(printf '%s' "$params" | cut -b "1-${CMD_PARAM_MAX}")
+	fi
+
+	# 仅 finished 边记录耗时, 其它情况写 NULL
+	case "$elapsed" in
+		''|*[!0-9]*) elapsed_sql=NULL ;;
+		*) elapsed_sql=$elapsed ;;
+	esac
+
+	sqlite3 "$CMD_DB" <<-EOF >/dev/null 2>&1
+		PRAGMA synchronous=FULL;
+		PRAGMA busy_timeout=3000;
+		INSERT OR REPLACE INTO commands(ts, cmd_id, stage, action, params, result, error, elapsed_ms)
+		VALUES($(date +%s), '$(sql_escape "$cmd_id")', '$(sql_escape "$stage")', '$(sql_escape "$action")', '$(sql_escape "$params")', '$(sql_escape "$result")', '$(sql_escape "$err")', $elapsed_sql);
+		DELETE FROM commands WHERE id NOT IN (SELECT id FROM commands ORDER BY id DESC LIMIT $CMD_DB_KEEP);
+	EOF
+	[ "$?" -eq 0 ] || log "cmd-db: write failed ($stage $result $action)"
+	return 0
+}
+
 # 读取并归一化 UCI 配置
 load_config() {
 	# 加载 /etc/config/mqtt-client 到配置环境
@@ -107,6 +239,8 @@ load_config() {
 	config_get METRICS_SPOOL_KB mqtt metrics_spool_kb 64
 	# MQTT keepalive(秒), 服务器上限 120
 	config_get KEEPALIVE mqtt keepalive 60
+	# 控制指令历史数据库路径, 置空表示不记录历史
+	config_get CMD_DB mqtt cmd_db "$CMD_DB_DEFAULT"
 	# VPS 管理接口 IP/域名, 用于自动拉取 CA 和账号
 	config_get SERVER_IP mqtt server_ip
 	# VPS 管理接口端口, 一般 HTTPS 为 443
@@ -386,13 +520,15 @@ info_payload() {
 	printf '{%s}' "$fields"
 }
 
-# 扫描采集器目录, 根据头部元数据生成四个列表
-# info/status/settings 列表为每行一个路径, metrics 列表为每行 "<interval> <path>"
+# 扫描采集器目录, 根据头部元数据生成五个列表
+# info/status/settings 列表为每行一个路径;
+# links 列表为每行 "<kind> <path>", metrics 列表为每行 "<interval> <path>"
 scan_collectors() {
-	local f channel interval
+	local f channel interval kind
 
 	INFO_LIST=""
 	STATUS_LIST=""
+	LINKS_LIST=""
 	METRICS_LIST=""
 	SETTINGS_LIST=""
 
@@ -400,6 +536,7 @@ scan_collectors() {
 		[ -x "$f" ] || continue
 		channel=$(sed -n 's/^# *channel *: *//p' "$f" 2>/dev/null | head -n 1)
 		interval=$(sed -n 's/^# *interval *: *//p' "$f" 2>/dev/null | head -n 1)
+		kind=$(sed -n 's/^# *kind *: *//p' "$f" 2>/dev/null | head -n 1)
 		case "$channel" in
 			info)
 				INFO_LIST="${INFO_LIST}${f}
@@ -407,6 +544,16 @@ scan_collectors() {
 				;;
 			status)
 				STATUS_LIST="${STATUS_LIST}${f}
+"
+				;;
+			links)
+				case "$kind" in
+					''|*[!A-Za-z0-9_-]*)
+						log "collector $(basename "$f"): invalid kind"
+						continue
+						;;
+				esac
+				LINKS_LIST="${LINKS_LIST}${kind} ${f}
 "
 				;;
 			settings)
@@ -437,12 +584,10 @@ collect_flat() {
 		frag=$(timeout 2 "$path" 2>/dev/null)
 		# 采集器必须输出单行 JSON 对象, 换行会破坏单行约定
 		frag=$(printf '%s' "$frag" | tr -d '\r\n')
-		case "$frag" in
-			\{*) ;;
-			*) frag="" ;;
-		esac
 		[ "$frag" = "{}" ] && frag=""
-		if [ -n "$frag" ] && printf '%s' "$frag" | jsonfilter -e '@' >/dev/null 2>&1; then
+		# 没有输出是正常情况(设备没有该项数据), 不记错误
+		[ -n "$frag" ] || continue
+		if printf '%s' "$frag" | jsonfilter -e '@' >/dev/null 2>&1; then
 			inner=${frag#?}
 			inner=${inner%?}
 			[ -n "$inner" ] && out="${out}${out:+,}$inner"
@@ -466,7 +611,7 @@ publish_info() {
 	fi
 	while :; do
 		if publish info "$TOPIC_PREFIX/$SN/info" "$payload" 1; then
-			log "$payload"
+			log "info: $payload"
 			return 0
 		fi
 		attempts=$((attempts + 1))
@@ -478,6 +623,44 @@ publish_info() {
 		sleep "$delay"
 		[ "$delay" -ge 60 ] || delay=$((delay * 2))
 	done
+}
+
+# 发布链路运行状态(不 retain): 采集器每行输出一个实体 JSON 对象(含 name 字段),
+# 逐条发布到 mrs/<SN>/status/<kind>/<name>, 内容原样透传
+publish_links() {
+	local kind path line name topic
+
+	[ -n "$LINKS_LIST" ] || return 0
+	while IFS=' ' read -r kind path; do
+		[ -n "$kind" ] && [ -n "$path" ] || continue
+		timeout 2 "$path" 2>/dev/null | tr -d '\r' | while IFS= read -r line; do
+			case "$line" in
+				'{'*'}') ;;
+				*) continue ;;
+			esac
+			if ! printf '%s' "$line" | jsonfilter -e '@' >/dev/null 2>&1; then
+				log "collector $(basename "$path"): invalid output"
+				continue
+			fi
+			name=$(printf '%s' "$line" | jsonfilter -e '@.name' 2>/dev/null)
+			[ -n "$name" ] || continue
+			# 主题只允许字母/数字/下划线/连字符, 顺带避免路径穿越
+			case "${kind}${name}" in
+				*[!A-Za-z0-9_-]*)
+					log "links: invalid kind/name, skipped"
+					continue
+					;;
+			esac
+			topic="$TOPIC_PREFIX/$SN/status/$kind/$name"
+			if publish link "$topic" "$line"; then
+				log "$line"
+			else
+				log "publish failed ($kind/$name)"
+			fi
+		done
+	done <<EOF
+$LINKS_LIST
+EOF
 }
 
 # 采集 settings 采集器输出: 每行一个实体 JSON 对象(含 kind 与 name 字段)
@@ -524,7 +707,7 @@ publish_settings() {
 		fi
 		if publish settings "$topic" "$line" 1; then
 			[ -n "$digest" ] && printf '%s\n' "$digest" > "$cache"
-			log "$line"
+			log "settings: $line"
 		else
 			log "settings: publish failed ($kind/$name)"
 		fi
@@ -579,6 +762,7 @@ action_meta() {
 #   # settings: yes  执行成功后刷新 retained settings
 handle_command() {
 	local msg=$1 cmd_id action ts now age params path timeout_s out rc result err
+	local recv_ms finish_ms elapsed
 
 	cmd_id=$(printf '%s' "$msg" | jsonfilter -e '@.cmd_id' 2>/dev/null)
 	action=$(printf '%s' "$msg" | jsonfilter -e '@.action' 2>/dev/null)
@@ -612,10 +796,23 @@ handle_command() {
 
 	log "received: $msg"
 
+	params=$(printf '%s' "$msg" | jsonfilter -e '@.params' 2>/dev/null)
+	case "$params" in
+		''|null) params='{}' ;;
+	esac
+
+	# 收到指令立即记一条, 执行结束再记一条(只带结果与耗时)
+	recv_ms=$(awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null)
+	case "$recv_ms" in
+		''|*[!0-9]*) recv_ms=0 ;;
+	esac
+	record_command "$cmd_id" received "$action" "$params" "" "" ""
+
 	# action 名只允许小写字母/数字/下划线/点/连字符, 顺带避免路径穿越
 	case "$action" in
 		''|*[!a-z0-9_.-]*)
 			log "invalid action: $action"
+			record_command "$cmd_id" finished "$action" "" unsupported invalid_action ""
 			ack "$cmd_id" unsupported invalid_action
 			return 0
 			;;
@@ -624,14 +821,10 @@ handle_command() {
 	path="$ACTIONS_DIR/$action"
 	if [ ! -x "$path" ]; then
 		log "unsupported action: $action"
+		record_command "$cmd_id" finished "$action" "" unsupported unknown_action ""
 		ack "$cmd_id" unsupported unknown_action
 		return 0
 	fi
-
-	params=$(printf '%s' "$msg" | jsonfilter -e '@.params' 2>/dev/null)
-	case "$params" in
-		''|null) params='{}' ;;
-	esac
 
 	timeout_s=$(action_meta "$path" timeout)
 	case "$timeout_s" in
@@ -645,6 +838,7 @@ handle_command() {
 				MQTT_CMD_ID="$cmd_id" MQTT_SN="$SN" MQTT_ACTION="$action" MQTT_TS="$ts" \
 				"$path" >/dev/null 2>&1
 		) &
+		record_command "$cmd_id" finished "$action" "" accepted "" ""
 		ack "$cmd_id" accepted
 		log "action $action accepted"
 		return 0
@@ -683,6 +877,14 @@ handle_command() {
 			;;
 	esac
 
+	# 先写历史再 ack, 保证 reboot 类指令重启后仍能查到记录
+	finish_ms=$(awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null)
+	case "$finish_ms" in
+		''|*[!0-9]*) finish_ms=0 ;;
+	esac
+	elapsed=$((finish_ms - recv_ms))
+	[ "$elapsed" -ge 0 ] || elapsed=0
+	record_command "$cmd_id" finished "$action" "" "$result" "$err" "$elapsed"
 	ack "$cmd_id" "$result" "$err"
 	log "action $action result=$result${err:+ ($err)}"
 
@@ -721,7 +923,11 @@ heartbeat_loop() {
 				linked=1
 			fi
 			write_state connected 1 "$rep"
-			log "$payload"
+			log "status: $payload"
+			# 设备级心跳成功后逐条上报链路状态, 单条报文只含一条链路
+			if [ "$rep" -eq 1 ]; then
+				publish_links
+			fi
 		else
 			link_state=$(classify_error)
 			has_default_route || link_state=no_network

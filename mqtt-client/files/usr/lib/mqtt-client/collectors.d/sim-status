@@ -1,0 +1,322 @@
+#!/bin/sh
+#
+# 采集器: SIM 链路运行状态(channel: links, kind: sim)
+#
+# 数据来源:
+#   /tmp/tracker-sim/<simN>/  模组运行状态(interface/sim_status/plmn/hcsq/freq/IPv4/realtime_net_status/timestamp)
+#   /etc/config/sim           仅用于得到"应存在的 SIM 清单"、enable 与模组 sysfs 路径
+# 配置类明细仍由 sim-settings 负责, 这里只读少量 UCI 字段用于判定状态。
+#
+# 输出: 每行一个 SIM 对象(含 name), 由 mqtt-client 逐条发布到
+#       mrs/<SN>/status/sim/<name>, 单条报文只含一张卡。
+#
+# 输出状态(state/state_code):
+#   在线      online        探测 ok, 全链路可用
+#   受限      limited       有 IP, 但网关/互联网/VPS/API 不可达(欠费、服务器故障等)
+#   待确认    unverified    有 IP 但还没有探测结果
+#   未拨号    no_ip         卡就绪但没拿到 IP
+#   无服务    no_service    hcsq 为 NOSERVICE(未注网)
+#   初始化中  initializing  卡已插入、正在初始化
+#   未插卡    no_sim        SIM not Inserted / removed
+#   卡被锁定  sim_locked    PIN/PUK 锁定、SIMLOCK、卡物理失效
+#   卡异常    sim_error     初始化失败或未识别的卡状态
+#   已禁用    disabled      uci sim.N.enable 为 0/false
+#   模组不存在 no_module    usb sysfs 路径不存在
+#   离线      offline       状态文件过期, 或模组在但 tracker 未运行
+#
+# 采集器整体只有 2 秒执行预算: 文件读取用内建 read, JSON 字段按需解析, 减少 fork。
+
+# channel: links
+# kind: sim
+
+TRACKER_DIR=/tmp/tracker-sim
+# 状态文件超过该秒数未更新即视为失效(AT 查询偶发超过 30 秒, 留出余量)
+STALE_SECONDS=60
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+num_or_null() {
+	case "$1" in
+		''|*[!0-9.-]*) printf 'null' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+num_or_zero() {
+	case "$1" in
+		''|*[!0-9]*) printf '0' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+bool_or_null() {
+	case "$1" in
+		true|false) printf '%s' "$1" ;;
+		*) printf 'null' ;;
+	esac
+}
+
+# 按 IP 与探测结果推导"已就绪"之后的连通性状态
+derive_connectivity() {
+	case "$net_status" in
+		ok)
+			state_code=online
+			state_label=在线
+			;;
+		"no ip"|"sim not ready")
+			state_code=no_ip
+			state_label=未拨号
+			;;
+		'')
+			if [ -n "$ipv4" ]; then
+				state_code=unverified
+				state_label=待确认
+			else
+				state_code=no_ip
+				state_label=未拨号
+			fi
+			;;
+		*)
+			state_code=limited
+			state_label=受限
+			;;
+	esac
+}
+
+# 输出一条 SIM 记录(依赖 loop 内的全局变量), 每行一个对象
+emit_sim() {
+	printf '{"name":"%s","device":"%s","operator":"%s","state":"%s","state_code":"%s","sim_status":"%s","net_status":"%s","net_mode":"%s","band":"%s","rsrp":%s,"sinr_db":%s,"rsrq_db":%s,"ip":"%s","rtt_ms":%s,"gw_rtt_ms":%s,"loss":%s,"usable":%s,"httping":%s,"stale":%s,"reason":"%s"}\n' \
+		"$name" "$dev" "$(escape "$operator")" "$state_label" "$state_code" \
+		"$(escape "$status_text")" "$net_status" "$sysmode" "$band" \
+		"$rsrp_json" "$sinr_json" "$rsrq_json" "$ipv4" \
+		"$rtt_json" "$gw_json" "$loss_json" "$usable_json" "$httping_json" \
+		"$stale" "$reason"
+}
+
+# 期望的 SIM 清单以 UCI 为准(包含未插模组、已禁用的卡); UCI 缺失时退回目录枚举。
+# 不能因 tracker 目录不存在就提前返回: 模组不在位时目录本来就缺失,
+# 仍需按 UCI 输出"模组不存在", 否则设备状态页会显示为空。
+expected=$(uci -q show sim 2>/dev/null | sed -n 's/^sim\.\(sim[0-9][0-9]*\)=.*/\1/p' | sort -u)
+if [ -z "$expected" ]; then
+	expected=$(ls "$TRACKER_DIR" 2>/dev/null | sed -n 's/^\(sim[0-9][0-9]*\)$/\1/p')
+fi
+
+now=$(date +%s)
+for name in $expected; do
+	sim_dir="$TRACKER_DIR/$name"
+
+	# 每条记录先重置为默认值, 避免沿用上一张卡的残留
+	dev=""
+	status_text=""
+	ipv4=""
+	plmn=""
+	hcsq=""
+	freq=""
+	net_state=""
+	operator=""
+	sysmode=""
+	band=""
+	rsrp=""
+	sinr=""
+	rsrq=""
+	net_status=""
+	rtt=""
+	loss=""
+	gw_rtt=""
+	usable=""
+	httping=""
+	stale=1
+	state_code=offline
+	state_label=离线
+	reason=""
+	rsrp_json=null
+	sinr_json=null
+	rsrq_json=null
+	rtt_json=0
+	gw_json=0
+	loss_json=0
+	usable_json=null
+	httping_json=null
+
+	# 1) 已禁用: tracker 仍在刷新 timestamp, 但状态文件是旧值, 必须优先判定
+	enable=$(uci -q get "sim.$name.enable" 2>/dev/null)
+	case "$enable" in
+		0|false|off|disabled)
+			state_code=disabled
+			state_label=已禁用
+			emit_sim
+			continue
+			;;
+	esac
+
+	# 2) 没有 tracker 目录: 区分"模组不在位"与"tracker 未运行"
+	usb=$(uci -q get "sim.$name.usb" 2>/dev/null)
+	if [ ! -d "$sim_dir" ]; then
+		if [ -n "$usb" ] && [ -e "$usb" ]; then
+			state_code=offline
+			state_label=离线
+			reason=tracker_not_running
+		else
+			state_code=no_module
+			state_label=模组不存在
+			reason=module_missing
+		fi
+		emit_sim
+		continue
+	fi
+
+	# 目录还在但模组已被拔掉时, 旧状态文件会一直过期, 这里直接判模组不存在
+	if [ -n "$usb" ] && [ ! -e "$usb" ]; then
+		state_code=no_module
+		state_label=模组不存在
+		reason=module_missing
+		emit_sim
+		continue
+	fi
+
+	[ -f "$sim_dir/interface" ] && IFS= read -r dev < "$sim_dir/interface"
+	[ -f "$sim_dir/sim_status" ] && IFS= read -r status_text < "$sim_dir/sim_status"
+	[ -f "$sim_dir/IPv4" ] && IFS= read -r ipv4 < "$sim_dir/IPv4"
+	# 这三个是 JSON 文件: tracker 的 _save 会用 jq 美化(多行), 必须整份读取
+	[ -f "$sim_dir/plmn" ] && plmn=$(cat "$sim_dir/plmn" 2>/dev/null)
+	[ -f "$sim_dir/hcsq" ] && hcsq=$(cat "$sim_dir/hcsq" 2>/dev/null)
+	[ -f "$sim_dir/freq" ] && freq=$(cat "$sim_dir/freq" 2>/dev/null)
+	[ -f "$sim_dir/realtime_net_status" ] && net_state=$(cat "$sim_dir/realtime_net_status" 2>/dev/null)
+
+	# 运营商: long_name 优先, 其次 short_name
+	if [ -n "$plmn" ]; then
+		plmn_vals=$(printf '%s' "$plmn" | jsonfilter -e '@.long_name' -e '@.short_name' 2>/dev/null)
+		long_name=""
+		short_name=""
+		{
+			IFS= read -r long_name
+			IFS= read -r short_name
+		} <<EOF
+$plmn_vals
+EOF
+		operator=$long_name
+		[ -n "$operator" ] || operator=$short_name
+	fi
+
+	# 信号: sysmode / rsrp_dbm / sinr_db / rsrq_db(字段随制式变化, 逐个解析避免错位)
+	if [ -n "$hcsq" ]; then
+		sysmode=$(printf '%s' "$hcsq" | jsonfilter -e '@.sysmode' 2>/dev/null)
+		rsrp=$(printf '%s' "$hcsq" | jsonfilter -e '@.rsrp_dbm' 2>/dev/null)
+		sinr=$(printf '%s' "$hcsq" | jsonfilter -e '@.sinr_db' 2>/dev/null)
+		rsrq=$(printf '%s' "$hcsq" | jsonfilter -e '@.rsrq_db' 2>/dev/null)
+	fi
+
+	# 频段: freq 文件记录当前小区 band_class, 前缀按制式区分 n(NR)/b(LTE)
+	if [ -n "$freq" ]; then
+		case "$sysmode" in
+			*NR*|*nr*|7) band_prefix=n ;;
+			*LTE*|*lte*|3) band_prefix=b ;;
+			*) band_prefix= ;;
+		esac
+		if [ -n "$band_prefix" ]; then
+			band=$(printf '%s' "$freq" | jsonfilter -e '@.bands[*].band_class' 2>/dev/null |
+				awk -v p="$band_prefix" 'NF { out = (out == "" ? p $0 : out " " p $0) } END { print out }')
+		fi
+	fi
+
+	# 实时探测: status / rtt_ms / loss / gw_rtt_ms / usable / httping
+	if [ -n "$net_state" ]; then
+		net_vals=$(printf '%s' "$net_state" | jsonfilter \
+			-e '@.status' -e '@.rtt_ms' -e '@.loss' -e '@.gw_rtt_ms' 2>/dev/null)
+		{
+			IFS= read -r net_status
+			IFS= read -r rtt
+			IFS= read -r loss
+			IFS= read -r gw_rtt
+		} <<EOF
+$net_vals
+EOF
+		usable=$(printf '%s' "$net_state" | jsonfilter -e '@.usable' 2>/dev/null)
+		httping=$(printf '%s' "$net_state" | jsonfilter -e '@.httping' 2>/dev/null)
+	fi
+
+	# 3) 新鲜度: timestamp 的 mtime 超过阈值视为过期
+	if [ -f "$sim_dir/timestamp" ]; then
+		mtime=$(stat -c %Y "$sim_dir/timestamp" 2>/dev/null)
+		case "$mtime" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ $((now - mtime)) -le "$STALE_SECONDS" ]; then
+					stale=0
+				fi
+				;;
+		esac
+	fi
+
+	# 4) 状态推导: 过期 -> 卡状态 -> 连通性
+	if [ "$stale" -eq 1 ]; then
+		state_code=offline
+		state_label=离线
+		reason=data_stale
+	else
+		case "$status_text" in
+			*"not Inserted"*|*"SIM removed"*)
+				state_code=no_sim
+				state_label=未插卡
+				;;
+			*"PIN"*|*"PUK"*|*"SIMLOCK"*|*"物理失效"*)
+				state_code=sim_locked
+				state_label=卡被锁定
+				;;
+			*"卡错误"*)
+				state_code=sim_error
+				state_label=卡异常
+				;;
+			*"SIM Initialized"*|*"SIM Ready"*)
+				if [ "$net_status" = "ok" ]; then
+					state_code=online
+					state_label=在线
+				elif [ "$sysmode" = "NOSERVICE" ]; then
+					state_code=no_service
+					state_label=无服务
+				else
+					derive_connectivity
+				fi
+				;;
+			*"SIM Inserted"*|*"Initializing"*)
+				state_code=initializing
+				state_label=初始化中
+				;;
+			'')
+				# E5 等模组可能不写 sim_status, 用 IP + 探测结果回退判断
+				reason=no_sim_status
+				if [ "$sysmode" = "NOSERVICE" ] && [ "$net_status" != "ok" ]; then
+					state_code=no_service
+					state_label=无服务
+				else
+					derive_connectivity
+				fi
+				;;
+			*)
+				state_code=sim_error
+				state_label=卡异常
+				;;
+		esac
+	fi
+
+	# 5) 只有已拨号类状态才输出信号与 IP, 避免展示过期读数
+	case "$state_code" in
+		online|limited|unverified|no_ip)
+			rsrp_json=$(num_or_null "$rsrp")
+			sinr_json=$(num_or_null "$sinr")
+			rsrq_json=$(num_or_null "$rsrq")
+			rtt_json=$(num_or_zero "$rtt")
+			gw_json=$(num_or_zero "$gw_rtt")
+			loss_json=$(num_or_zero "$loss")
+			usable_json=$(bool_or_null "$usable")
+			httping_json=$(bool_or_null "$httping")
+			;;
+		*)
+			ipv4=""
+			;;
+	esac
+
+	emit_sim
+done

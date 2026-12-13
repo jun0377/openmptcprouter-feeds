@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mqtt-client
 PKG_VERSION:=1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=13
 
 PKG_LICENSE:=GPL-2.0
 
@@ -19,7 +19,7 @@ define Package/$(PKG_NAME)
   SECTION:=OMR
   CATEGORY:=OpenMPTCProuter
   TITLE:=OpenMPTCProuter MQTT client
-  DEPENDS:=+mosquitto-client-ssl +jsonfilter +curl
+  DEPENDS:=+mosquitto-client-ssl +jsonfilter +curl +sqlite3-cli
   PKGARCH:=all
 endef
 
@@ -47,20 +47,31 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) ./files/usr/bin/mqtt-client $(1)/usr/bin/mqtt-client
 	$(INSTALL_DIR) $(1)/usr/lib/mqtt-client/collectors.d
+	# 采集器命名: <模块>-<类型>, 目录里同一模块的脚本相邻
 	# 核心采集器: 设备名称、版本信息、出口 IP、运行时长、工作模式, 默认启用
-	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/info-device $(1)/usr/lib/mqtt-client/collectors.d/info-device
-	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/info-version $(1)/usr/lib/mqtt-client/collectors.d/info-version
-	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/status-ip $(1)/usr/lib/mqtt-client/collectors.d/status-ip
-	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/status-uptime $(1)/usr/lib/mqtt-client/collectors.d/status-uptime
-	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/status-mode $(1)/usr/lib/mqtt-client/collectors.d/status-mode
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/device-info $(1)/usr/lib/mqtt-client/collectors.d/device-info
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/version-info $(1)/usr/lib/mqtt-client/collectors.d/version-info
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/ip-status $(1)/usr/lib/mqtt-client/collectors.d/ip-status
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/uptime-status $(1)/usr/lib/mqtt-client/collectors.d/uptime-status
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/mode-status $(1)/usr/lib/mqtt-client/collectors.d/mode-status
+	# 链路采集器: 每行一个实体, 发布到 mrs/<SN>/status/<kind>/<name>
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/sim-status $(1)/usr/lib/mqtt-client/collectors.d/sim-status
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/lan-status $(1)/usr/lib/mqtt-client/collectors.d/lan-status
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/dhcp-status $(1)/usr/lib/mqtt-client/collectors.d/dhcp-status
 	# 配置类采集器: 输出 retained settings, 内容未变化时客户端不重复发布
-	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/settings-sim $(1)/usr/lib/mqtt-client/collectors.d/settings-sim
-	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/settings-wifi $(1)/usr/lib/mqtt-client/collectors.d/settings-wifi
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/sim-settings $(1)/usr/lib/mqtt-client/collectors.d/sim-settings
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/wifi-settings $(1)/usr/lib/mqtt-client/collectors.d/wifi-settings
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/mode-settings $(1)/usr/lib/mqtt-client/collectors.d/mode-settings
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/dhcp-settings $(1)/usr/lib/mqtt-client/collectors.d/dhcp-settings
 	# 指令动作: 每个脚本对应一个 action, 新增指令只需新增脚本
 	$(INSTALL_DIR) $(1)/usr/lib/mqtt-client/actions.d
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/ping $(1)/usr/lib/mqtt-client/actions.d/ping
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/reboot $(1)/usr/lib/mqtt-client/actions.d/reboot
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_name $(1)/usr/lib/mqtt-client/actions.d/set_name
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_mode $(1)/usr/lib/mqtt-client/actions.d/set_mode
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_sim $(1)/usr/lib/mqtt-client/actions.d/set_sim
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_wifi $(1)/usr/lib/mqtt-client/actions.d/set_wifi
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_dhcp $(1)/usr/lib/mqtt-client/actions.d/set_dhcp
 	# 示例模板以 0644 安装, 默认不执行; 去掉 .example 并 chmod +x 后生效
 	$(INSTALL_DATA) ./files/usr/lib/mqtt-client/collectors.d/*.example $(1)/usr/lib/mqtt-client/collectors.d/
 	$(INSTALL_DIR) $(1)/etc/mosquitto/certs

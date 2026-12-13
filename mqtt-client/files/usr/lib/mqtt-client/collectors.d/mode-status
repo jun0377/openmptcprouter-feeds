@@ -1,0 +1,96 @@
+#!/bin/sh
+#
+# 采集器: 聚合隧道运行状态(channel: links, kind: tunnel)
+#
+# 数据来源: /tmp/tracker-ovpn/tracker-ovpn.json, 由 omr-tracker 探测 omrvpn 后写入:
+#   {"status":"OK|ERROR","msg":"network ready!","latency":58,"loss":0,
+#    "interface":"omrvpn","ts":1784348680,"timestamp":"12:24:40"}
+# 每行输出一条实体, 客户端发布到 mrs/<SN>/status/tunnel/<name>, 内容原样透传。
+
+# channel: links
+# kind: tunnel
+
+TRACKER_FILE=/tmp/tracker-ovpn/tracker-ovpn.json
+# 探测文件超过该秒数未更新即视为过期
+STALE_SECONDS=90
+DEFAULT_NAME=omrvpn
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+emit() {
+	printf '{"name":"%s","state":"%s","state_code":"%s","status":"%s","msg":"%s","latency_ms":%s,"loss":%s,"stale":%s,"ts":%s}\n' \
+		"$name" "$state" "$state_code" "$status" "$(escape "$msg")" \
+		"$latency_json" "$loss_json" "$stale" "$ts_json"
+}
+
+name=$DEFAULT_NAME
+status=""
+msg=""
+latency_json=null
+loss_json=null
+ts_json=null
+stale=1
+state=未连接
+state_code=offline
+
+# 非聚合模式不存在聚合隧道
+mode=$(uci -q get global.global.mode)
+if [ "$mode" != "aggregate" ]; then
+	state=未启用
+	state_code=disabled
+	msg="mode=${mode:-unknown}"
+	emit
+	exit 0
+fi
+
+if [ ! -f "$TRACKER_FILE" ]; then
+	msg="tracker file not found"
+	emit
+	exit 0
+fi
+
+doc=$(cat "$TRACKER_FILE" 2>/dev/null)
+status=$(printf '%s' "$doc" | jsonfilter -e '@.status' 2>/dev/null)
+msg=$(printf '%s' "$doc" | jsonfilter -e '@.msg' 2>/dev/null)
+iface=$(printf '%s' "$doc" | jsonfilter -e '@.interface' 2>/dev/null)
+latency=$(printf '%s' "$doc" | jsonfilter -e '@.latency' 2>/dev/null)
+loss=$(printf '%s' "$doc" | jsonfilter -e '@.loss' 2>/dev/null)
+ts=$(printf '%s' "$doc" | jsonfilter -e '@.ts' 2>/dev/null)
+
+# 主题名只允许字母/数字/下划线/连字符
+case "$iface" in
+	''|*[!A-Za-z0-9_-]*) ;;
+	*) name=$iface ;;
+esac
+
+case "$latency" in
+	''|*[!0-9]*) latency_json=null ;;
+	*) latency_json=$latency ;;
+esac
+case "$loss" in
+	''|*[!0-9]*) loss_json=null ;;
+	*) loss_json=$loss ;;
+esac
+
+now=$(date +%s)
+case "$ts" in
+	''|*[!0-9]*) ts_json=null ;;
+	*)
+		ts_json=$ts
+		[ $((now - ts)) -le "$STALE_SECONDS" ] && stale=0
+		;;
+esac
+
+if [ "$status" = "OK" ] && [ "$stale" -eq 0 ]; then
+	state=已连接
+	state_code=online
+else
+	state=未连接
+	state_code=offline
+	[ -n "$status" ] || status=UNKNOWN
+	[ -n "$msg" ] || msg="tunnel not ready"
+fi
+
+emit

@@ -42,9 +42,11 @@ for section in $sections; do
 	else
 		password_set=false
 	fi
+	# 明文密钥供管理平台按需回显, settings 主题走 TLS
+	key=$(uci -q get "wireless.${section}.key")
 
-	printf '{"kind":"wifi","name":"%s","device":"%s","ssid":"%s","mode":"%s","network":"%s","encryption":"%s","hidden":%s,"disabled":%s,"channel":"%s","hwmode":"%s","password_set":%s}\n' \
+	printf '{"kind":"wifi","name":"%s","device":"%s","ssid":"%s","mode":"%s","network":"%s","encryption":"%s","hidden":%s,"disabled":%s,"channel":"%s","hwmode":"%s","password_set":%s,"key":"%s"}\n' \
 		"$(escape "$section")" "$(escape "$dev")" "$(escape "$ssid")" \
 		"$(escape "$mode")" "$(escape "$network")" "$(escape "$encryption")" \
-		"$hidden" "$disabled" "$(escape "$channel")" "$(escape "$hwmode")" "$password_set"
+		"$hidden" "$disabled" "$(escape "$channel")" "$(escape "$hwmode")" "$password_set" "$(escape "$key")"
 done

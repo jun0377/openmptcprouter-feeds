@@ -3,11 +3,11 @@
 # 采集器模板: 系统负载(channel: metrics)
 #
 # 启用方法:
-#   cp metrics-load.example load
-#   chmod +x load
+#   cp load-metrics.example load-metrics
+#   chmod +x load-metrics
 #   /etc/init.d/mqtt-client restart
 #
-# 说明: 每 10 秒上报一次 1/5/15 分钟平均负载, type 为脚本文件名(此处为 load)。
+# 说明: 每 10 秒上报一次 1/5/15 分钟平均负载, type 为脚本文件名(此处为 load-metrics)。
 
 # channel: metrics
 # interval: 10

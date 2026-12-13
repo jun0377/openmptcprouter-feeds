@@ -1,0 +1,21 @@
+#!/bin/sh
+#
+# 采集器模板: 有线 WAN 链路状态(channel: links, kind: wan)
+#
+# 启用方法:
+#   cp wan-status.example wan-status
+#   chmod +x wan-status
+#   /etc/init.d/mqtt-client restart
+#
+# 说明: channel=links 的采集器每行输出一个实体 JSON 对象(必须含 name),
+#       mqtt-client 逐条发布到 mrs/<SN>/status/wan/<name>, 不 retained。
+
+# channel: links
+# kind: wan
+
+routes=$(ip -4 route 2>/dev/null | grep -c '^default')
+case "$routes" in
+	''|*[!0-9]*) routes=0 ;;
+esac
+
+printf '{"name":"wan","default_routes":%s}\n' "$routes"

@@ -1,0 +1,137 @@
+#!/bin/sh
+#
+# 动作: 修改 LAN 网关与 DHCP 地址池(set_dhcp)
+#
+# version: 1
+# params: gw=IPv4, mask=IPv4, start=IPv4, end=IPv4,
+#         leasetime(可选, 如 12h), enabled(可选, 是否启用 DHCP)
+# settings: yes
+# timeout: 20
+#
+# 与设备网页 dhcp.setDHCPSettings 一致:
+#   写 network.lan.ipaddr/netmask 并 commit network,
+#   地址池换算成 dhcp.lan.start(相对网络地址的偏移)与 dhcp.lan.limit(地址数量) 后 commit dhcp。
+# 改网关会短暂断开 LAN, 网络重载放后台执行, 立即 ack。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() {
+	printf '{"result":"failed","error":"%s"}\n' "$1"
+	exit 1
+}
+
+params=$(cat)
+[ -n "$params" ] || fail missing_params
+
+gw=$(printf '%s' "$params" | jsonfilter -e '@.gw' 2>/dev/null)
+mask=$(printf '%s' "$params" | jsonfilter -e '@.mask' 2>/dev/null)
+start_ip=$(printf '%s' "$params" | jsonfilter -e '@.start' 2>/dev/null)
+end_ip=$(printf '%s' "$params" | jsonfilter -e '@.end' 2>/dev/null)
+leasetime=$(printf '%s' "$params" | jsonfilter -e '@.leasetime' 2>/dev/null)
+enabled=$(printf '%s' "$params" | jsonfilter -e '@.enabled' 2>/dev/null)
+
+# 兼容旧版服务端未裁剪的空参数
+case "$leasetime" in null) leasetime="" ;; esac
+case "$enabled" in null) enabled="" ;; esac
+
+[ -n "$gw" ] && [ -n "$mask" ] && [ -n "$start_ip" ] && [ -n "$end_ip" ] || fail missing_params
+
+case "$leasetime" in
+	''|infinite) ;;
+	*[!0-9hmsd]*) fail invalid_leasetime ;;
+esac
+case "$enabled" in
+	''|true|false|1|0) ;;
+	*) fail invalid_enabled ;;
+esac
+
+# 校验网关/掩码/地址池: 同网段、结束不小于起始, 并换算成 start 偏移与 limit 数量
+calc=$(awk -v ip="$gw" -v msk="$mask" -v s="$start_ip" -v e="$end_ip" '
+function parse(v, a) {
+	if (split(v, a, ".") != 4)
+		return 0
+	for (i = 1; i <= 4; i++) {
+		if (a[i] !~ /^[0-9]+$/ || a[i] + 0 > 255)
+			return 0
+	}
+	return 1
+}
+# 掩码必须是连续的 1, 即每段为 255 的整数前缀
+function valid_mask(m,   i, v, partial, zero) {
+	for (i = 1; i <= 4; i++) {
+		v = m[i] + 0
+		if (v == 255) {
+			if (partial || zero)
+				return 0
+			continue
+		}
+		if (v == 0) {
+			zero = 1
+			continue
+		}
+		if (v != 128 && v != 192 && v != 224 && v != 240 && v != 248 && v != 252 && v != 254)
+			return 0
+		if (partial || zero)
+			return 0
+		partial = 1
+	}
+	return 1
+}
+function network_of(a, m,   i, block, n) {
+	n = 0
+	for (i = 1; i <= 4; i++) {
+		block = 256 - (m[i] + 0)
+		n = n * 256 + ((a[i] + 0) - (a[i] + 0) % block)
+	}
+	return n
+}
+function ip2int(a) {
+	return ((a[1] + 0) * 16777216) + ((a[2] + 0) * 65536) + ((a[3] + 0) * 256) + (a[4] + 0)
+}
+BEGIN {
+	if (!parse(ip, g) || !parse(msk, m) || !parse(s, a) || !parse(e, b))
+		exit 1
+	if (!valid_mask(m))
+		exit 1
+	if ((m[1] + 0) + (m[2] + 0) + (m[3] + 0) + (m[4] + 0) == 0)
+		exit 1
+	net = network_of(g, m)
+	if (network_of(a, m) != net || network_of(b, m) != net)
+		exit 1
+	hosts = 1
+	for (i = 1; i <= 4; i++)
+		hosts = hosts * (256 - (m[i] + 0))
+	if (hosts <= 2)
+		exit 1
+	# 地址池不能占用网络地址与广播地址
+	if (ip2int(a) <= net || ip2int(b) >= net + hosts - 1)
+		exit 1
+	if (ip2int(b) < ip2int(a))
+		exit 1
+	printf "%d %d", ip2int(a) - net, ip2int(b) - ip2int(a) + 1
+}')
+[ -n "$calc" ] || fail invalid_pool
+
+offset=${calc%% *}
+limit=${calc##* }
+
+uci -q get network.lan >/dev/null 2>&1 || fail no_lan_section
+uci -q get dhcp.lan >/dev/null 2>&1 || fail no_dhcp_section
+
+uci -q set network.lan.ipaddr="$gw" || fail uci_set_failed
+uci -q set network.lan.netmask="$mask" || fail uci_set_failed
+uci -q commit network || fail uci_commit_failed
+
+uci -q set dhcp.lan.start="$offset" || fail uci_set_failed
+uci -q set dhcp.lan.limit="$limit" || fail uci_set_failed
+[ -n "$leasetime" ] && uci -q set dhcp.lan.leasetime="$leasetime"
+case "$enabled" in
+	true|1) uci -q set dhcp.lan.ignore=0 ;;
+	false|0) uci -q set dhcp.lan.ignore=1 ;;
+esac
+uci -q commit dhcp || fail uci_commit_failed
+
+# 网关/地址池在 network 与 dnsmasq 重载后生效, 放后台避免阻塞 ack
+( sleep 2; /etc/init.d/network reload >/dev/null 2>&1; /etc/init.d/dnsmasq restart >/dev/null 2>&1 ) &
+
+printf '{"result":"ok"}\n'

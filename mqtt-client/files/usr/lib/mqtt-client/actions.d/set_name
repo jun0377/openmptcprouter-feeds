@@ -6,7 +6,7 @@
 # params: name=string(1..64)
 # timeout: 10
 #
-# 名称与 collectors.d/info-device 使用同一来源: /etc/config/global 的 alias。
+# 名称与 collectors.d/device-info 使用同一来源: /etc/config/global 的 alias。
 # stdin 为 params JSON, 成功后立即刷新 retained info, 让服务端拿到新的上报名称。
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin

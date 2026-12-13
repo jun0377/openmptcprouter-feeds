@@ -1,7 +1,20 @@
 #!/bin/sh
 # 升级兼容:
+#   0. 采集器脚本改名为 <模块>-<类型>, 清理旧版本随包安装的文件
 #   1. 旧配置只有 host, 补齐 server_ip/server_port
 #   2. 旧的 enabled 开关迁移为 enable
+
+# 采集器按目录扫描执行, 旧文件名残留会导致同一采集器跑两遍; 只删包内安装过的名字,
+# 用户自己启用的示例(load/speed/status-wan 等)保持原样。
+COLLECTORS_DIR=/usr/lib/mqtt-client/collectors.d
+for legacy in \
+	info-device info-version \
+	settings-dhcp settings-mode settings-sim settings-wifi \
+	status-dhcp status-ip status-lan status-mode status-sim status-uptime
+do
+	rm -f "$COLLECTORS_DIR/$legacy"
+done
+
 [ -f /etc/config/mqtt-client ] || exit 0
 
 changed=0

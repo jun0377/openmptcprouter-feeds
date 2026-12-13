@@ -1,0 +1,143 @@
+#!/bin/sh
+#
+# 动作: 切换工作模式并下发聚合服务器参数(set_mode)
+#
+# version: 3
+# params: mode=single|aggregate|balance,
+#         ip=IPv4(可选), port=1..65535(可选), transport=tcp|udp(可选),
+#         channel=simN|wanN(可选, 单卡模式的出口链路)
+# settings: yes
+# timeout: 20
+#
+# 与设备网页 serverManager.applyAggregateConfig 行为一致:
+#   写 global.global.mode, 聚合参数写 openmptcprouter.vps.ip/port 与 settings.vpn,
+#   同步各 VPN 后端的服务器地址, 最后后台重启 openmptcprouter-vps 应用配置。
+# 重启耗时较长, 放后台执行, 立即 ack ok; 新配置由 settings/status 下一轮上报。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() {
+	printf '{"result":"failed","error":"%s"}\n' "$1"
+	exit 1
+}
+
+# 校验 IPv4 点分十进制(每段 0-255)
+valid_ipv4() {
+	case "$1" in
+		''|*[!0-9.]*) return 1 ;;
+	esac
+	printf '%s' "$1" | awk -F. '
+		NF != 4 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++) {
+				if ($i !~ /^[0-9]+$/ || $i + 0 > 255) exit 1
+			}
+		}
+	'
+}
+
+params=$(cat)
+mode=$(printf '%s' "$params" | jsonfilter -e '@.mode' 2>/dev/null)
+case "$mode" in
+	single|aggregate|balance) ;;
+	*) fail invalid_mode ;;
+esac
+
+ip=$(printf '%s' "$params" | jsonfilter -e '@.ip' 2>/dev/null)
+port=$(printf '%s' "$params" | jsonfilter -e '@.port' 2>/dev/null)
+transport=$(printf '%s' "$params" | jsonfilter -e '@.transport' 2>/dev/null)
+channel=$(printf '%s' "$params" | jsonfilter -e '@.channel' 2>/dev/null)
+
+# 兼容旧版服务端未裁剪的空参数
+case "$ip" in null) ip="" ;; esac
+case "$port" in null) port="" ;; esac
+case "$transport" in null) transport="" ;; esac
+case "$channel" in null) channel="" ;; esac
+
+if [ -n "$ip" ]; then
+	valid_ipv4 "$ip" || fail invalid_ip
+fi
+
+if [ -n "$port" ]; then
+	case "$port" in
+		''|*[!0-9]*) fail invalid_port ;;
+	esac
+	[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || fail invalid_port
+fi
+
+vpn=""
+if [ -n "$transport" ]; then
+	case "$transport" in
+		tcp) vpn=selfvpn ;;
+		udp) vpn=mqvpn ;;
+		*) fail invalid_transport ;;
+	esac
+fi
+
+if [ -n "$channel" ]; then
+	case "$channel" in
+		sim[0-9]*|wan[0-9]*) ;;
+		*) fail invalid_channel ;;
+	esac
+	# 只允许纯字母数字, 防止写入异常字符
+	case "$channel" in
+		*[!a-z0-9]*) fail invalid_channel ;;
+	esac
+fi
+
+uci -q set global.global.mode="$mode" || fail uci_set_failed
+[ -n "$channel" ] && uci -q set global.single.channel="$channel"
+uci -q commit global || fail uci_commit_failed
+
+# 聚合服务器参数
+if [ -n "$ip" ]; then
+	# vps.ip 是 list, 先清空再写入第一个地址
+	uci -q delete openmptcprouter.vps.ip
+	uci -q add_list openmptcprouter.vps.ip="$ip"
+fi
+[ -n "$port" ] && uci -q set openmptcprouter.vps.port="$port"
+[ -n "$vpn" ] && uci -q set openmptcprouter.settings.vpn="$vpn"
+
+[ -n "$(uci -q changes openmptcprouter)" ] && uci -q commit openmptcprouter
+
+# 与设备网页一致: 服务器地址同步到各 VPN 后端, 只改已存在的配置段
+if [ -n "$ip" ]; then
+	[ -n "$(uci -q get shadowsocks-libev.sss0)" ] && {
+		uci -q set shadowsocks-libev.sss0.server="$ip"
+		uci -q commit shadowsocks-libev
+	}
+	[ -n "$(uci -q get shadowsocks-rust.sss0)" ] && {
+		uci -q set shadowsocks-rust.sss0.server="$ip"
+		uci -q commit shadowsocks-rust
+	}
+	[ -n "$(uci -q get glorytun.vpn)" ] && {
+		uci -q set glorytun.vpn.host="$ip"
+		uci -q commit glorytun
+	}
+	[ -n "$(uci -q get glorytun-udp.vpn)" ] && {
+		uci -q set glorytun-udp.vpn.host="$ip"
+		uci -q commit glorytun-udp
+	}
+	[ -n "$(uci -q get dsvpn.vpn)" ] && {
+		uci -q set dsvpn.vpn.host="$ip"
+		uci -q commit dsvpn
+	}
+	[ -n "$(uci -q get mlvpn.general)" ] && {
+		uci -q set mlvpn.general.host="$ip"
+		uci -q commit mlvpn
+	}
+	[ -n "$(uci -q get openvpn.omr)" ] && {
+		uci -q delete openvpn.omr.remote
+		uci -q add_list openvpn.omr.remote="$ip"
+		uci -q commit openvpn
+	}
+	[ -n "$(uci -q get selfvpn.selfvpn)" ] && {
+		uci -q set selfvpn.selfvpn.remoteAddr="$ip"
+		uci -q commit selfvpn
+	}
+fi
+
+# 应用工作模式(设备网页同样调用这条命令), 放后台避免阻塞 ack
+( /etc/init.d/openmptcprouter-vps restart >/dev/null 2>&1 ) &
+
+printf '{"result":"ok"}\n'

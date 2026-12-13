@@ -1,0 +1,44 @@
+#!/bin/sh
+#
+# 采集器: LAN 与 DHCP 状态(channel: links, kind: lan)
+#
+# 数据来源: ubus network.interface.lan、UCI dhcp.lan、/tmp/dhcp.leases
+# 输出一行 LAN 对象(含 name), 由 mqtt-client 发布到 mrs/<SN>/status/lan/<name>。
+
+# channel: links
+# kind: lan
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+lan_status=$(ubus call network.interface.lan status 2>/dev/null)
+ip=""
+mask=""
+ifname=""
+if [ -n "$lan_status" ]; then
+	ip=$(printf '%s' "$lan_status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+	mask=$(printf '%s' "$lan_status" | jsonfilter -e '@["ipv4-address"][0].mask' 2>/dev/null)
+	ifname=$(printf '%s' "$lan_status" | jsonfilter -e '@.l3_device' 2>/dev/null)
+fi
+[ -n "$ip" ] || ip=$(uci -q get network.lan.ipaddr)
+[ -n "$mask" ] || mask=$(uci -q get network.lan.netmask)
+
+# dhcp.lan 使用 start + limit(地址数量), 不是 end
+enabled=1
+[ "$(uci -q get dhcp.lan.ignore)" = "1" ] && enabled=0
+start=$(uci -q get dhcp.lan.start)
+limit=$(uci -q get dhcp.lan.limit)
+leasetime=$(uci -q get dhcp.lan.leasetime)
+
+leases=0
+if [ -f /tmp/dhcp.leases ]; then
+	leases=$(grep -c . /tmp/dhcp.leases 2>/dev/null)
+fi
+case "$leases" in
+	''|*[!0-9]*) leases=0 ;;
+esac
+
+printf '{"name":"lan","ifname":"%s","ip":"%s","netmask":"%s","dhcp":{"enabled":%s,"start":"%s","limit":"%s","leasetime":"%s","leases":%s}}\n' \
+	"$(escape "$ifname")" "$(escape "$ip")" "$(escape "$mask")" \
+	"$enabled" "$(escape "$start")" "$(escape "$limit")" "$(escape "$leasetime")" "$leases"

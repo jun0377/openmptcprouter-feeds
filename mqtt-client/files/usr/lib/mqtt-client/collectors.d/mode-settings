@@ -1,0 +1,35 @@
+#!/bin/sh
+#
+# 采集器: 工作模式与聚合服务器配置(channel: settings)
+#
+# 每行输出一个实体对象, 客户端按 mrs/<SN>/settings/mode/global 单独 retained 上报;
+# 内容未变化时客户端自动跳过。
+# 传输模式由 openmptcprouter.settings.vpn 反推(与设备网页 getAggregateConfig 一致):
+#   mqvpn -> udp, 其余(默认 selfvpn) -> tcp
+
+# channel: settings
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+mode=$(uci -q get global.global.mode)
+case "$mode" in
+	single|aggregate|balance) ;;
+	*) mode="" ;;
+esac
+
+# vps.ip 是 list, 取第一个地址
+ip=$(uci -q get openmptcprouter.vps.ip 2>/dev/null | awk '{print $1}')
+port=$(uci -q get openmptcprouter.vps.port)
+# 单卡模式的出口链路
+channel=$(uci -q get global.single.channel)
+
+vpn=$(uci -q get openmptcprouter.settings.vpn)
+case "$vpn" in
+	mqvpn) transport=udp ;;
+	*) transport=tcp ;;
+esac
+
+printf '{"kind":"mode","name":"global","mode":"%s","ip":"%s","port":"%s","transport":"%s","channel":"%s"}\n' \
+	"$(escape "$mode")" "$(escape "$ip")" "$(escape "$port")" "$(escape "$transport")" "$(escape "$channel")"

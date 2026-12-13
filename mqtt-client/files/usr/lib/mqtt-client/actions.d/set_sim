@@ -1,0 +1,70 @@
+#!/bin/sh
+#
+# 动作: 修改 SIM 链路配置(set_sim)
+#
+# version: 1
+# params: name=simN, alias, enable(bool), net, apn, auth, user,
+#         passwd(可选, 留空不修改), clear_passwd(bool, 清空密码)
+# settings: yes
+# timeout: 20
+#
+# 只写 /etc/config/sim, 提交后触发 settings 重新上报;
+# 网络重载放后台, 避免阻塞 ack。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() {
+	printf '{"result":"failed","error":"%s"}\n' "$1"
+	exit 1
+}
+
+params=$(cat)
+[ -n "$params" ] || fail missing_params
+
+name=$(printf '%s' "$params" | jsonfilter -e '@.name' 2>/dev/null)
+case "$name" in
+	sim[0-9]*) ;;
+	*) fail invalid_name ;;
+esac
+uci -q get "sim.$name" >/dev/null 2>&1 || fail unknown_sim
+
+set_opt() {
+	uci -q set "sim.$name.$1=$2" || fail uci_set_failed
+}
+
+alias=$(printf '%s' "$params" | jsonfilter -e '@.alias' 2>/dev/null)
+[ -n "$alias" ] && set_opt alias "$alias"
+
+enable=$(printf '%s' "$params" | jsonfilter -e '@.enable' 2>/dev/null)
+case "$enable" in
+	true|1) set_opt enable 1 ;;
+	false|0) set_opt enable 0 ;;
+esac
+
+net=$(printf '%s' "$params" | jsonfilter -e '@.net' 2>/dev/null)
+[ -n "$net" ] && set_opt net "$net"
+
+apn=$(printf '%s' "$params" | jsonfilter -e '@.apn' 2>/dev/null)
+[ -n "$apn" ] && set_opt apn "$apn"
+
+auth=$(printf '%s' "$params" | jsonfilter -e '@.auth' 2>/dev/null)
+[ -n "$auth" ] && set_opt auth "$auth"
+
+user=$(printf '%s' "$params" | jsonfilter -e '@.user' 2>/dev/null)
+[ -n "$user" ] && set_opt user "$user"
+
+clear_passwd=$(printf '%s' "$params" | jsonfilter -e '@.clear_passwd' 2>/dev/null)
+case "$clear_passwd" in
+	true|1) set_opt passwd "" ;;
+	*)
+		passwd=$(printf '%s' "$params" | jsonfilter -e '@.passwd' 2>/dev/null)
+		[ -n "$passwd" ] && set_opt passwd "$passwd"
+		;;
+esac
+
+uci -q commit sim || fail uci_commit_failed
+
+# 让新配置生效(重拨由 tracker-sim 负责), 后台执行
+( /etc/init.d/network reload >/dev/null 2>&1 ) &
+
+printf '{"result":"ok"}\n'

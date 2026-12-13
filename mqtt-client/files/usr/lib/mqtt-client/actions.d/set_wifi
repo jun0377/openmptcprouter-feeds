@@ -1,0 +1,66 @@
+#!/bin/sh
+#
+# 动作: 修改 WIFI 配置(set_wifi)
+#
+# version: 1
+# params: name(wifi-iface 段名), ssid, encryption, channel, hidden(bool),
+#         disabled(bool), passwd(可选, 留空不修改), clear_passwd(bool, 清空密钥)
+# settings: yes
+# timeout: 20
+#
+# 只写 /etc/config/wireless, 提交后触发 settings 重新上报;
+# wifi reload 放后台, 避免阻塞 ack。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() {
+	printf '{"result":"failed","error":"%s"}\n' "$1"
+	exit 1
+}
+
+params=$(cat)
+[ -n "$params" ] || fail missing_params
+
+name=$(printf '%s' "$params" | jsonfilter -e '@.name' 2>/dev/null)
+[ -n "$name" ] || fail invalid_name
+uci -q get "wireless.$name" >/dev/null 2>&1 || fail unknown_wifi
+
+set_opt() {
+	uci -q set "wireless.$name.$1=$2" || fail uci_set_failed
+}
+
+ssid=$(printf '%s' "$params" | jsonfilter -e '@.ssid' 2>/dev/null)
+[ -n "$ssid" ] && set_opt ssid "$ssid"
+
+encryption=$(printf '%s' "$params" | jsonfilter -e '@.encryption' 2>/dev/null)
+[ -n "$encryption" ] && set_opt encryption "$encryption"
+
+channel=$(printf '%s' "$params" | jsonfilter -e '@.channel' 2>/dev/null)
+[ -n "$channel" ] && set_opt channel "$channel"
+
+hidden=$(printf '%s' "$params" | jsonfilter -e '@.hidden' 2>/dev/null)
+case "$hidden" in
+	true|1) set_opt hidden 1 ;;
+	false|0) set_opt hidden 0 ;;
+esac
+
+disabled=$(printf '%s' "$params" | jsonfilter -e '@.disabled' 2>/dev/null)
+case "$disabled" in
+	true|1) set_opt disabled 1 ;;
+	false|0) set_opt disabled 0 ;;
+esac
+
+clear_passwd=$(printf '%s' "$params" | jsonfilter -e '@.clear_passwd' 2>/dev/null)
+case "$clear_passwd" in
+	true|1) set_opt key "" ;;
+	*)
+		passwd=$(printf '%s' "$params" | jsonfilter -e '@.passwd' 2>/dev/null)
+		[ -n "$passwd" ] && set_opt key "$passwd"
+		;;
+esac
+
+uci -q commit wireless || fail uci_commit_failed
+
+( wifi reload >/dev/null 2>&1 ) &
+
+printf '{"result":"ok"}\n'

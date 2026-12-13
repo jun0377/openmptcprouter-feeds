@@ -1,0 +1,65 @@
+#!/bin/sh
+#
+# 采集器: LAN 网关与 DHCP 地址池配置(channel: settings)
+#
+# 输出 dhcp/lan 实体, 客户端按 mrs/<SN>/settings/dhcp/lan 单独 retained 上报;
+# 内容未变化时客户端自动跳过。
+# dhcp.lan 用 start(相对网络地址的偏移) + limit(地址数量) 保存, 这里换算成地址池
+# 起止地址, 与设备网页 dhcp.getDHCPSettings 的语义一致。
+
+# channel: settings
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+gw=$(uci -q get network.lan.ipaddr)
+mask=$(uci -q get network.lan.netmask)
+leasetime=$(uci -q get dhcp.lan.leasetime)
+offset=$(uci -q get dhcp.lan.start)
+limit=$(uci -q get dhcp.lan.limit)
+
+case "$offset" in ''|*[!0-9]*) offset=0 ;; esac
+case "$limit" in ''|*[!0-9]*) limit=0 ;; esac
+
+enabled=1
+[ "$(uci -q get dhcp.lan.ignore)" = "1" ] && enabled=0
+
+# 掩码按段折算网络地址(掩码段只会是 0/128/192/.../255), 加偏移量得到地址池起止;
+# 网关或掩码非法时不输出地址, 由平台侧提示补全。
+pool=$(awk -v ip="$gw" -v msk="$mask" -v off="$offset" -v cnt="$limit" '
+function parse(v, a) {
+	if (split(v, a, ".") != 4)
+		return 0
+	for (i = 1; i <= 4; i++) {
+		if (a[i] !~ /^[0-9]+$/ || a[i] + 0 > 255)
+			return 0
+	}
+	return 1
+}
+function network_of(a, m,   i, block, n) {
+	n = 0
+	for (i = 1; i <= 4; i++) {
+		block = 256 - (m[i] + 0)
+		n = n * 256 + ((a[i] + 0) - (a[i] + 0) % block)
+	}
+	return n
+}
+BEGIN {
+	if (!parse(ip, g) || !parse(msk, m))
+		exit 0
+	net = network_of(g, m)
+	s = net + off
+	e = (cnt > 0) ? s + cnt - 1 : s
+	printf "%d.%d.%d.%d %d.%d.%d.%d", \
+		int(s / 16777216) % 256, int(s / 65536) % 256, int(s / 256) % 256, s % 256, \
+		int(e / 16777216) % 256, int(e / 65536) % 256, int(e / 256) % 256, e % 256
+}')
+start=${pool%% *}
+end=${pool##* }
+[ "$start" = "$pool" ] && start=""
+[ "$end" = "$pool" ] && end=""
+
+printf '{"kind":"dhcp","name":"lan","gw":"%s","mask":"%s","start":"%s","end":"%s","leasetime":"%s","enabled":%s}\n' \
+	"$(escape "$gw")" "$(escape "$mask")" "$(escape "$start")" "$(escape "$end")" \
+	"$(escape "$leasetime")" "$enabled"

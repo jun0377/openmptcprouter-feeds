@@ -3,8 +3,8 @@
 # 采集器模板: 设备硬件信息(channel: info)
 #
 # 启用方法:
-#   cp info-hardware.example info-hardware
-#   chmod +x info-hardware
+#   cp hardware-info.example hardware-info
+#   chmod +x hardware-info
 #   /etc/init.d/mqtt-client restart
 #
 # 说明: channel=info 的采集器只在开机/重连后执行一次, 结果随 retained 的

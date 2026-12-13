@@ -31,3 +31,5 @@ config mqtt 'mqtt'
 	option metrics_spool_kb '64'
 	# MQTT keepalive(秒), 服务器最大允许 120
 	option keepalive '60'
+	# 服务器控制指令历史数据库路径(overlay 持久分区), 置空关闭历史记录
+	option cmd_db '/opt/db/mqtt-commands.db'

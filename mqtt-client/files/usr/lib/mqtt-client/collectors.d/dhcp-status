@@ -1,0 +1,74 @@
+#!/bin/sh
+#
+# 采集器: DHCP 服务运行状态与租约(channel: links, kind: dhcp)
+#
+# 数据来源: UCI dhcp.lan、dnsmasq 进程、/tmp/dhcp.leases、/proc/net/arp
+# 输出一行 DHCP 对象(含 name), 由 mqtt-client 发布到 mrs/<SN>/status/dhcp/<name>。
+# 租约与设备网页 lan.dhcp_leases 一致: dnsmasq 动态租约 + ARP 表中静态 IP 的局域网设备。
+
+# channel: links
+# kind: dhcp
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+enabled=1
+[ "$(uci -q get dhcp.lan.ignore)" = "1" ] && enabled=0
+
+running=0
+pidof dnsmasq >/dev/null 2>&1 && running=1
+
+leasefile=$(uci -q get 'dhcp.@dnsmasq[0].leasefile')
+[ -n "$leasefile" ] || leasefile=/tmp/dhcp.leases
+
+now=$(date +%s)
+items=""
+count=0
+seen=" "
+
+# 1. dnsmasq 动态租约: <过期时间> <MAC> <IP> <主机名> <client-id>
+if [ -f "$leasefile" ]; then
+	while read -r expire mac ip host rest; do
+		[ -n "$mac" ] && [ -n "$ip" ] || continue
+		case "$expire" in
+			''|*[!0-9]*) expire=0 ;;
+		esac
+		if [ "$expire" -eq 0 ]; then
+			# 0 表示永久租约, 与设备网页一致取 -1
+			remain=-1
+		else
+			remain=$((expire - now))
+			[ "$remain" -gt 0 ] || remain=0
+		fi
+		mac_lc=$(printf '%s' "$mac" | tr 'A-Z' 'a-z')
+		items="${items}${items:+,}{\"hostname\":\"$(escape "$host")\",\"ipaddr\":\"$(escape "$ip")\",\"macaddr\":\"$(escape "$mac")\",\"expire\":${remain},\"static\":false}"
+		count=$((count + 1))
+		seen="${seen}${mac_lc} "
+	done < "$leasefile"
+fi
+
+# 2. ARP 表补充静态 IP 设备: 仅 br-lan、已解析、同子网、排除路由器自身
+lan_ip=$(uci -q get network.lan.ipaddr)
+lan_prefix=${lan_ip%.*}
+if [ -n "$lan_prefix" ] && [ -f /proc/net/arp ]; then
+	while read -r ip hwtype flags mac mask dev rest; do
+		[ "$dev" = "br-lan" ] && [ "$flags" = "0x2" ] || continue
+		[ -n "$mac" ] && [ "$mac" != "00:00:00:00:00:00" ] || continue
+		[ "$ip" != "$lan_ip" ] || continue
+		case "$ip" in
+			"$lan_prefix".*) ;;
+			*) continue ;;
+		esac
+		mac_lc=$(printf '%s' "$mac" | tr 'A-Z' 'a-z')
+		case "$seen" in
+			*" ${mac_lc} "*) continue ;;
+		esac
+		items="${items}${items:+,}{\"hostname\":\"*\",\"ipaddr\":\"$(escape "$ip")\",\"macaddr\":\"$(escape "$mac")\",\"expire\":-1,\"static\":true}"
+		count=$((count + 1))
+		seen="${seen}${mac_lc} "
+	done < /proc/net/arp
+fi
+
+printf '{"name":"lan","enabled":%s,"running":%s,"leases":%s,"items":[%s]}\n' \
+	"$enabled" "$running" "$count" "$items"
