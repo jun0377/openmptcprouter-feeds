@@ -25,7 +25,8 @@ log_msg() {
 	printf '[%s] [LCD] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null
 }
 
-# 查找待升级的 tft 文件: 只认 /root/*.tft, 忽略上传中的 .part 与已重命名的历史文件
+# 查找待升级的 tft 文件: 只认 /root/*.tft, 忽略上传中的 .part 与历史 .failed 文件
+# 升级失败不改名; 是否已刷入由 /boot/lcd-fw.md5 判断, 检测屏幕只在服务启动后 5 分钟内进行
 find_upgrade_file() {
 	ls -1t /root/*.tft 2>/dev/null | head -n 1
 }

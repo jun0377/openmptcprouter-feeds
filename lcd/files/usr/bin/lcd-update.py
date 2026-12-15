@@ -6,10 +6,11 @@
 #
 # 由 /etc/init.d/lcd 在检测到 /root/*.tft 时作为 procd 实例启动:
 #   1. 比对 /boot/lcd-fw.md5 里记录的固件 MD5, 与待升级文件一致则直接跳过(恢复出厂后不会重复升级)
-#   2. 按 HMI 下载协议联机、校验 FLASH 大小、分块下发 tft 文件
-#   3. 依次尝试 DOWNLOAD_BAUDS 里的波特率, 每种尝试 ATTEMPTS_PER_BAUD 次
+#   2. 服务启动后 5 分钟内持续探测屏幕; 超过 5 分钟仍未检测到屏幕则停止探测, 等下次开机
+#   3. 按 HMI 下载协议联机、校验 FLASH 大小、分块下发 tft 文件, 只尝试一次下载
 #   4. 成功后把文件 MD5 写到 /boot/lcd-fw.md5, 不改名(文件来自只读 rootfs, 改不动也不必要)
-#   5. 全部失败后重命名为 <name>.tft.failed.<日期时间>, 避免每次开机反复重试
+#   5. 任何失败(空文件/超出FLASH/传输失败/5分钟内未检测到屏幕)都保留 .tft 不改名,
+#      记录失败原因后直接启动 lcd.py, 等下次开机再尝试
 #   6. 结束时 exec 成 /usr/bin/lcd.py, PID 不变, 不需要重启 lcd 服务
 #
 # 为什么把 MD5 记在 /boot: /root 位于 overlay, 恢复出厂会被 jffs2reset 清空,
@@ -19,7 +20,6 @@
 #
 
 import argparse								# 命令行参数
-import datetime							# 生成重命名后缀
 import errno								# 区分 EINTR/EAGAIN
 import fcntl								# 升级互斥锁
 import hashlib								# 计算固件 MD5
@@ -37,10 +37,11 @@ EMPTY_CMD = b"\x00\xff\xff\xff"			# 联机前先发一条空指令
 DEFAULT_DEV = "/dev/ttyAMA4"				# uart4, 与 lcd.py 保持一致
 RUNTIME_BAUD = 115200						# 屏幕运行波特率, lcd.py 固定使用该值
 
-# 依次尝试的下载波特率(从高到低), 以及每种波特率的尝试次数
+# 下载波特率候选(从高到低), 实际只取主机支持的第一个尝试一次
 # 921600 实测可用; 460800 在本型号(TJC8548X250, 固件196)上会握手失败, 不再尝试
 DOWNLOAD_BAUDS = (921600, 460800, 230400, 115200)
-ATTEMPTS_PER_BAUD = 2
+SCREEN_PROBE_WINDOW = 300				# 启动后检测屏幕的时间窗口(秒)
+SCREEN_PROBE_INTERVAL = 10				# 未检测到屏幕时的探测间隔(秒)
 
 CHUNK_SIZE = 4096						# 协议规定每包 4096 字节
 CHUNK_TIMEOUT = 5.0						# 单包应答超时(秒)
@@ -178,7 +179,7 @@ def acquire_lock():
 	return fd
 
 
-# 扫描待升级文件: 只认 /root/*.tft, 忽略上传中的 *.part 与已重命名的历史文件
+# 扫描待升级文件: 只认 /root/*.tft, 忽略上传中的 *.part 与历史文件
 def scan_upgrade_file():
 	best = ""
 	best_mtime = 0
@@ -192,7 +193,10 @@ def scan_upgrade_file():
 		path = os.path.join("/root", name)
 		if not os.path.isfile(path):
 			continue
-		mtime = os.path.getmtime(path)
+		try:
+			mtime = os.path.getmtime(path)
+		except OSError:
+			continue
 		if mtime > best_mtime:
 			best = path
 			best_mtime = mtime
@@ -225,18 +229,6 @@ def save_flashed_md5(md5):
 		log("recorded firmware md5 %s in %s" % (md5, MD5_MARKER))
 	except OSError as e:
 		log("write %s failed: %s" % (MD5_MARKER, e))
-
-
-# 把 tft 文件重命名: 成功加日期后缀, 失败加 .failed.<日期> 后缀
-def rename_file(path, failed):
-	ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-	suffix = ".failed." if failed else "."
-	new_path = "%s%s%s" % (path, suffix, ts)
-	try:
-		os.replace(path, new_path)
-		log("renamed %s -> %s" % (path, new_path))
-	except OSError as e:
-		log("rename %s failed: %s" % (path, e))
 
 
 # 关闭串口, 忽略重复关闭等错误
@@ -446,6 +438,7 @@ def download(fd, path, size, dl_baud):
 
 
 def main():
+	start_time = time.monotonic()			# 以服务启动时刻作为 5 分钟检测窗口起点
 	open_log()
 
 	parser = argparse.ArgumentParser(description="TJC HMI firmware updater")
@@ -485,7 +478,7 @@ def main():
 	else:
 		baud_list = list(DOWNLOAD_BAUDS)
 
-	# 过滤掉主机串口不支持的波特率, 避免屏幕切到主机跟不上的速率
+	# 过滤掉主机串口不支持的波特率, 只取第一个可用值尝试一次下载
 	usable_bauds = []
 	for baud in baud_list:
 		try:
@@ -496,8 +489,8 @@ def main():
 	if not usable_bauds:
 		log("no usable download baud, fallback to %d" % RUNTIME_BAUD)
 		usable_bauds = [RUNTIME_BAUD]
+	dl_baud = usable_bauds[0]
 
-	# 文件可能已被上一次失败升级重命名, 这里再扫一遍以便被 procd 重新拉起时仍能工作
 	path = args.file
 	if not path or not os.path.isfile(path):
 		path = scan_upgrade_file()
@@ -506,16 +499,20 @@ def main():
 		exec_lcd()
 		return 0
 
-	size = os.path.getsize(path)
+	try:
+		size = os.path.getsize(path)
+		md5 = file_md5(path) if size > 0 else ""
+	except OSError as e:
+		log("upgrade failed: reason=read_error (%s), keep %s unchanged until next boot" % (e, path))
+		exec_lcd()
+		return 0
 	log("upgrade file: %s (%d bytes)" % (path, size))
 	if size <= 0:
-		log("empty file, mark as failed")
-		rename_file(path, failed=True)
+		log("upgrade failed: reason=invalid_file (empty file), keep %s unchanged until next boot" % path)
 		exec_lcd()
 		return 0
 
 	# 屏幕里已经是这一版固件就跳过: 只认 /boot/lcd-fw.md5 里记着的 MD5, 与文件是否来自只读 rootfs 无关
-	md5 = file_md5(path)
 	log("upgrade file md5: %s" % md5)
 	flashed_md5 = "" if args.force else read_flashed_md5()
 	if args.force:
@@ -529,41 +526,59 @@ def main():
 	elif not args.force:
 		log("no recorded firmware md5, upgrading")
 
-	# 依次尝试每种下载波特率, 每种最多 ATTEMPTS_PER_BAUD 次
-	for dl_baud in usable_bauds:
-		for attempt in range(1, ATTEMPTS_PER_BAUD + 1):
-			log("download baud %d, attempt %d/%d" % (dl_baud, attempt, ATTEMPTS_PER_BAUD))
-
+	# 服务启动后 5 分钟内持续探测屏幕; 超时后停止探测, 保留 .tft 等下次开机
+	probe_deadline = start_time + SCREEN_PROBE_WINDOW
+	log("detect screen for upgrade within %d seconds" % SCREEN_PROBE_WINDOW)
+	fd = None
+	info = None
+	while time.monotonic() < probe_deadline:
+		try:
 			fd, info = connect_screen(args.dev)
-			if fd is None:
-				log("connect failed")
-				time.sleep(0.5)
-				continue
+		except OSError as e:
+			log("screen probe error: %s" % e)
+			fd, info = None, None
+		if fd is not None:
+			break
+		remain = probe_deadline - time.monotonic()
+		if remain <= 0:
+			break
+		delay = min(SCREEN_PROBE_INTERVAL, remain)
+		log("no screen detected, retry in %.0f seconds (%.0f seconds left)" % (delay, remain))
+		time.sleep(delay)
+	if fd is None:
+		log("upgrade skipped: reason=no_screen (not detected within %d seconds), keep %s unchanged until next boot" %
+			(SCREEN_PROBE_WINDOW, path))
+		exec_lcd()
+		return 0
 
-			try:
-				# FLASH 放不下时没必要继续尝试
-				if info and info["flash"] and size > info["flash"]:
-					log("file is larger than screen flash (%d > %d)" % (size, info["flash"]))
-					rename_file(path, failed=True)
-					exec_lcd()
-					return 0
+	flash = info.get("flash", 0) if info else 0
+	if flash and size > flash:
+		log("upgrade failed: reason=flash_too_small (%d > %d), keep %s unchanged until next boot" %
+			(size, flash, path))
+		close_uart(fd)
+		exec_lcd()
+		return 0
 
-				if download(fd, path, size, dl_baud):
-					log("upgrade succeeded")
-					close_uart(fd)
-					fd = None
-					time.sleep(3)			# 等待屏幕重启进入新工程
-					save_flashed_md5(md5)	# 记到启动分区, 恢复出厂后据此跳过重复升级
-					exec_lcd()
-					return 0
-			finally:
-				if fd is not None:
-					close_uart(fd)
+	log("screen detected, download baud %d" % dl_baud)
+	ok = False
+	try:
+		ok = download(fd, path, size, dl_baud)
+	except OSError as e:
+		log("download error: %s" % e)
+		ok = False
+	finally:
+		close_uart(fd)
+		fd = None
 
-			time.sleep(0.5)
+	if not ok:
+		log("upgrade failed: reason=transfer_failed (baud %d), keep %s unchanged until next boot" %
+			(dl_baud, path))
+		exec_lcd()
+		return 0
 
-	log("upgrade failed, tried bauds: %s" % ",".join(str(b) for b in usable_bauds))
-	rename_file(path, failed=True)
+	log("upgrade succeeded")
+	time.sleep(3)			# 等待屏幕重启进入新工程
+	save_flashed_md5(md5)	# 记到启动分区, 恢复出厂后据此跳过重复升级
 	exec_lcd()
 	return 0
 
