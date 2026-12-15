@@ -5,6 +5,7 @@
 
 . /lib/functions.sh
 . /usr/share/omr/lib/sim_log.sh
+. /usr/share/omr/lib/sim-datebase.sh
 
 ifname=$1
 
@@ -151,6 +152,7 @@ function clear_sim_state
     [ -d "$dir" ] || return 0
     rm -f "$dir/plmn" "$dir/iccid" "$dir/imsi" "$dir/freq" \
           "$dir/monsc" "$dir/monnc" "$dir/IPv4" "$dir/IPv6"
+    sim_db_clear "$ifname"
 }
 
 # 检查拨号
@@ -825,8 +827,10 @@ function update_state
     # 当前驻留小区信息
     atcmd_get_sim_monsc_realtime $1
 
-    # 相邻小区信息
-    atcmd_get_sim_monnc_realtime $1
+    # 相邻小区信息,保存到数据库
+    if atcmd_get_sim_monnc_realtime $1; then
+        sim_db_record "$ifname"
+    fi
 
     # 优选小区策略
     # atcmd_pci_auto_select $1
