@@ -6,195 +6,20 @@ USE_PROCD=1
 
 # 引入模块化脚本
 EASYTIER_LIB_DIR="/usr/share/easytier"
+[ -f "${EASYTIER_LIB_DIR}/log.sh" ] && . "${EASYTIER_LIB_DIR}/log.sh"
 [ -f "${EASYTIER_LIB_DIR}/utils.sh" ] && . "${EASYTIER_LIB_DIR}/utils.sh"
 [ -f "${EASYTIER_LIB_DIR}/firewall.sh" ] && . "${EASYTIER_LIB_DIR}/firewall.sh"
-[ -f "${EASYTIER_LIB_DIR}/download.sh" ] && . "${EASYTIER_LIB_DIR}/download.sh"
 
+# 注册并启动 EasyTier 通断检测脚本的 procd 实例
 check() {
-    if [ ! -z "$checkip" ]; then
-        echo ' ' >/tmp/easytier_check
-        cat > /tmp/easytier_check <<'EOF'
-#!/bin/sh
-time="$(($(uci -q get easytier.@easytier[0].checktime) * 60))"
-if [ -z "$time" ]; then
-    time=120
-    uci -q set easytier.@easytier[0].checktime=2
-    uci commit easytier
-fi
-
-while true; do
-    if [ "$(uci -q get easytier.@easytier[0].enabled)" = "1" ]; then
-        /bin/ping -c 3 223.5.5.5 -w 5 >/dev/null 2>&1
-        if [ "$?" == "0" ]; then
-            if [ ! -z "$(uci -q get easytier.@easytier[0].checkip)" ]; then
-                online=""
-                for ip in $(uci -q get easytier.@easytier[0].checkip); do
-                    ms=`echo $(/bin/ping -4 $ip -c 2 -w 4 -q) | awk -F '/' '{print $4}'`
-                    [ ! -z "$ms" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 通断检测：${ip} 延迟：${ms}ms " >>/tmp/easytier.log && online=1
-                    [ -z "$ms" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 通断检测：${ip} 网络中断 " >>/tmp/easytier.log
-                done
-                [ "$online" != "1" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 通断检测：$(uci -q get easytier.@easytier[0].checkip) 所有指定IP皆无法ping通,重新启动程序！ " >>/tmp/easytier.log && /etc/init.d/easytier restart
-            fi
-        else
-            echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 通断检测：检测到互联网未能成功访问，跳过检测 " >>/tmp/easytier.log
-        fi
-    else
-        echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 通断检测：程序已关闭，退出检测 " >>/tmp/easytier.log
-        /etc/init.d/easytier restart
-        break
-    fi
-    sleep $((time))
-    [ "$(du -k /tmp/easytier.log | cut -f1)" = "1000" ] && echo " " >/tmp/easytier.log
-done
-EOF
-        chmod +x /tmp/easytier_check
-        procd_open_instance
-      	procd_set_param respawn
-      	procd_set_param command /tmp/easytier_check
-      	procd_close_instance
-    fi
+    procd_open_instance
+    procd_set_param respawn
+    procd_set_param command /bin/sh /usr/share/easytier/check.sh
+    procd_close_instance
 }
 
-# get_tz 函数已移至 utils.sh，保留兼容性包装
-# 如果 utils.sh 未加载，使用内联定义
-if ! type get_tz >/dev/null 2>&1; then
-get_tz() {
-	SET_TZ=""
-	[ -e "/etc/localtime" ] && return
-	for tzfile in /etc/TZ /var/etc/TZ
-	do
-		[ -e "$tzfile" ] || continue
-		tz="$(cat $tzfile 2>/dev/null)"
-	done
-	[ -z "$tz" ] && return
-	SET_TZ=$tz
-}
-fi
-
-shell_quote() {
-	printf "'%s'" "$(printf "%s" "$1" | sed "s/'/'\\\\''/g")"
-}
-
-check_bin() {
-	# 优先使用 UCI 配置的代理列表（list 类型），否则使用默认值
-	local proxys=""
-	local proxy_list=$(uci -q get easytier.@easytier[0].github_proxys)
-	
-	# 判断是否有多个代理
-	if [ ! -z "$proxy_list" ]; then
-		if [[ "$(grep "list github_proxys" /etc/config/easytier | awk '{print $3}' | wc -l)" -eq 1 ]]; then
-			proxys="$proxy_list"
-		else
-			proxys=$(cat /etc/config/easytier | grep 'list github_proxys' | awk -F 'list github_proxys' '{print $2}' | sed "s/'/\n/g" | tr -d " ' ")
-		fi
-	fi
-	
-	# 如果没有配置代理，使用默认值
-	if [ -z "$proxys" ]; then
-		proxys="https://ghproxy.net/ https://gh-proxy.com/ https://cdn.gh-proxy.com/ https://ghfast.top/"
-	fi
-	
-	curltest=`which curl`
-	user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-	
-	if [ -z "$curltest" ] || [ ! -s "`which curl`" ] ; then
-       		tag="$( wget --no-check-certificate -T 5 -t 3 --user-agent "$user_agent" --max-redirect=0 --output-document=-  https://api.github.com/repos/EasyTier/EasyTier/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       		[ -z "$tag" ] && tag="$( wget --no-check-certificate -T 5 -t 3 --user-agent "$user_agent" --quiet --output-document=-  https://api.github.com/repos/EasyTier/EasyTier/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-   	 else
-       		tag="$( curl -k --connect-timeout 3 --user-agent "$user_agent"  https://api.github.com/repos/EasyTier/EasyTier/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-       		[ -z "$tag" ] && tag="$( curl -Lk --connect-timeout 3 --user-agent "$user_agent" -s  https://api.github.com/repos/EasyTier/EasyTier/releases/latest  2>&1 | grep 'tag_name' | cut -d\" -f4 )"
-   	fi
-	# 如果获取失败，从 UCI 配置或使用默认版本
-	if [ -z "$tag" ]; then
-		tag=$(uci -q get easytier.@easytier[0].fallback_version)
-		[ -z "$tag" ] && tag="v2.6.4"
-	fi
-	echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 开始在线下载${tag}版本，${proxy}https://github.com/EasyTier/EasyTier/releases/download/${tag}/easytier-linux-${cpucore}-${tag}.zip下载较慢耐心等候" >>/tmp/easytier.log
-	echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 开始在线下载${tag}版本，${proxy}https://github.com/EasyTier/EasyTier/releases/download/${tag}/easytier-linux-${cpucore}-${tag}.zip下载较慢耐心等候" >>/tmp/easytierweb.log
-	if ! command -v unzip >/dev/null 2>&1; then
-		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 系统缺少 unzip，无法解压下载的 EasyTier 压缩包，请安装 unzip 后重试" >>/tmp/easytier.log
-		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 系统缺少 unzip，无法解压下载的 EasyTier 压缩包，请安装 unzip 后重试" >>/tmp/easytierweb.log
-		return 1
-	fi
-        mkdir -p "$path"
-	for proxy in $proxys ; do
-	        if curl -L -k -o /tmp/easytier.zip --connect-timeout 10 --retry 3 "${proxy}https://github.com/EasyTier/EasyTier/releases/download/${tag}/easytier-linux-${cpucore}-${tag}.zip" || \
-		wget --no-check-certificate --timeout=10 --tries=3 -O /tmp/easytier.zip "${proxy}https://github.com/EasyTier/EasyTier/releases/download/${tag}/easytier-linux-${cpucore}-${tag}.zip" ; then
-			unzip -j -q -o /tmp/easytier.zip -d /tmp
-	         	chmod +x /tmp/easytier-core /tmp/easytier-cli /tmp/easytier-web /tmp/easytier-web-embed || true
-	         	if [ "$(uci -q get easytier.@easytier[0].enabled)" = "1" ] ; then
-	         		mv -f /tmp/easytier-core ${path}/
-	         		mv -f /tmp/easytier-cli ${path}/
-	         		chmod +x "$easytierbin"
-	         		if [ "$($easytierbin -h 2>&1 | wc -l)" -gt 3 ] ; then
-                   			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : ${easytierbin} 下载成功" >>/tmp/easytier.log
-                 		else
-                    			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : ${proxy}https://github.com/EasyTier/EasyTier/releases/download/${tag}/easytier-linux-${cpucore}-${tag}.zip 下载不完整，请手动下载上传程序" >>/tmp/easytier.log
-                 		fi
-	         	fi
-	         	if [ "$(uci -q get easytier.@easytier[0].web_enabled)" = "1" ] ; then
-	         		mv -f /tmp/easytier-web-embed ${webbin} || true
-	         		chmod +x "$webbin"
-	         		if [ "$($webbin -h 2>&1 | wc -l)" -gt 3 ] ; then
-					echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : ${webbin} 下载成功" >>/tmp/easytierweb.log
-                 		else
-					echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : ${proxy}https://github.com/EasyTier/EasyTier/releases/download/${tag}/easytier-linux-${cpucore}-${tag}.zip 下载不完整，请手动下载上传程序" >>/tmp/easytierweb.log
-                 		fi
-	         	fi
-                 	
-                	rm -rf /tmp/easytier.zip 
-			break
- 		 else
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : ${proxy}https://github.com/EasyTier/EasyTier/releases/download/${tag}/easytier-linux-${cpucore}-${tag}.zip 下载失败，请手动下载上传程序" >>/tmp/easytier.log
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : ${proxy}https://github.com/EasyTier/EasyTier/releases/download/${tag}/easytier-linux-${cpucore}-${tag}.zip 下载失败，请手动下载上传程序" >>/tmp/easytierweb.log
-		fi
-	done
-}
-
-check_config() {
-		   config_file="/etc/easytier/config.toml"
-                   instance_name=$(cat $config_file | grep "instance_name =" | awk '{print $3}'| tr -d '" ')
-                   socks_port=$(cat $config_file | grep "socks5_proxy" | awk -F ":" '{print $3}'| tr -d '" ')
-                   [ -z "$(grep -F 'listeners = []' $config_file)" ] && listenermode="ON"
-                   tcp_port=$(grep -oE '"tcp://(\[::\]|0\.0\.0\.0):[0-9]+"' "$config_file" | head -n1 | sed -E 's/.*:([0-9]+)"/\1/')
-                   udp_port=$(grep -oE '"udp://(\[::\]|0\.0\.0\.0):[0-9]+"' "$config_file" | head -n1 | sed -E 's/.*:([0-9]+)"/\1/')
-                   ws_port=$(grep -oE '"ws://(\[::\]|0\.0\.0\.0):[0-9]+"' "$config_file" | head -n1 | sed -E 's/.*:([0-9]+)"/\1/')
-                   wss_port=$(grep -oE '"wss://(\[::\]|0\.0\.0\.0):[0-9]+"' "$config_file" | head -n1 | sed -E 's/.*:([0-9]+)"/\1/')
-                   wg_port=$(grep -oE '"wg://(\[::\]|0\.0\.0\.0):[0-9]+"' "$config_file" | head -n1 | sed -E 's/.*:([0-9]+)"/\1/')
-                   quic_port=$(grep -oE '"quic://(\[::\]|0\.0\.0\.0):[0-9]+"' "$config_file" | head -n1 | sed -E 's/.*:([0-9]+)"/\1/')
-                   tunname=$(grep "dev_name =" "$config_file" | awk '{print $3}' | tr -d "'\", ")
-                   proxy_network=$(grep -F '[[proxy_network]]' $config_file)
-                   wireguard_port=$(cat $config_file | grep "wireguard_listen = " | awk -F ":" '{print $2}'| tr -d '/", ')
-                   log="$(uci -q get easytier.@easytier[0].log || echo off)"
-                   echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 检测配置文件可用性 ${easytierbin} --check-config --config-file ${config_file}" >>/tmp/easytier.log
-                   ${easytierbin} --check-config --config-file ${config_file} >> /tmp/easytier.log 2>&1 &
-                   
-		   echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 开始运行 ${easytierbin} -c ${config_file}" >>/tmp/easytier.log
-                   procd_open_instance
-                   get_tz
-		   [ -z "$SET_TZ" ] || procd_set_param env TZ="$SET_TZ"
-		   procd_set_param command /bin/sh -c "
-			cd /tmp ; ${easytierbin} -c ${config_file} --console-log-level ${log} >> /tmp/easytier.log 2>&1 &
-			ET_CORE_PID=\$!
-			{
-			while true; do
-				LOG_SIZE=\$(ls -l /tmp/easytier.log | awk '{print int(\$5/1024)}')
-				if [ \$LOG_SIZE -gt 5120 ]; then
-					tail -n 500 /tmp/easytier.log > /tmp/easytier.log.tmp
-					mv /tmp/easytier.log.tmp /tmp/easytier.log
-				fi
-				sleep 300
-			done
-			} &
-			LOG_MANAGEMENT_PID=\$!
-			trap \"kill -TERM \$ET_CORE_PID; kill -TERM \$LOG_MANAGEMENT_PID; exit\" SIGINT SIGTERM EXIT
-			wait \$ET_CORE_PID
-		   "
-		   
-}
-
+# 从 UCI 读取 EasyTier 配置项到同名全局变量，供启动和防火墙配置使用
 get_etconfig() {
-		web_config="$(uci -q get easytier.@easytier[0].web_config)"
 		network_name="$(uci -q get easytier.@easytier[0].network_name)"
 		network_secret="$(uci -q get easytier.@easytier[0].network_secret)"
 		ip_dhcp="$(uci -q get easytier.@easytier[0].ip_dhcp || echo 0)"
@@ -218,6 +43,7 @@ get_etconfig() {
 		vpn_portal="$(uci -q get easytier.@easytier[0].vpn_portal)"
 		mtu="$(uci -q get easytier.@easytier[0].mtu)"
 		default_protocol="$(uci -q get easytier.@easytier[0].default_protocol)"
+		[ -z "$default_protocol" ] && default_protocol="-"
 		disable_encryption="$(uci -q get easytier.@easytier[0].disable_encryption || echo 0)"
 		whitelist="$(uci -q get easytier.@easytier[0].whitelist)"
 		multi_thread="$(uci -q get easytier.@easytier[0].multi_thread || echo 0)"
@@ -226,7 +52,7 @@ get_etconfig() {
 		latency_first="$(uci -q get easytier.@easytier[0].latency_first || echo 0)"
 		exit_node="$(uci -q get easytier.@easytier[0].exit_node || echo 0)"
 		smoltcp="$(uci -q get easytier.@easytier[0].smoltcp || echo 0)"
-		exit_nodes="$(uci -q get easytier.@easytier[0].exit_nodes || echo 0)"
+		exit_nodes="$(uci -q get easytier.@easytier[0].exit_nodes)"
 		no_tun="$(uci -q get easytier.@easytier[0].no_tun || echo 0)"
 		manual_routes="$(uci -q get easytier.@easytier[0].manual_routes)"
 		log="$(uci -q get easytier.@easytier[0].log || echo off)"
@@ -264,356 +90,215 @@ get_etconfig() {
 		
 }
 
-set_firewall() {
-		# Check if auto_config_firewall is enabled
-		if [ "$auto_config_firewall" != "1" ]; then
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 自动防火墙配置已禁用，跳过配置" >>/tmp/easytier.log
-			return
-		fi
-		
-			if [ ! -z "$tcp_port" ] ; then
-		    		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_tcp_udp 放行端口 ${tcp_port} " >>/tmp/easytier.log
-                    		uci -q delete firewall.easytier_tcp_udp
-		    		uci set firewall.easytier_tcp_udp=rule
-		    		uci set firewall.easytier_tcp_udp.name="easytier_tcp_udp"
-		    		uci set firewall.easytier_tcp_udp.target="ACCEPT"
-		    		uci set firewall.easytier_tcp_udp.src="wan"
-		    		uci set firewall.easytier_tcp_udp.proto="tcp udp"
-		    		uci set firewall.easytier_tcp_udp.dest_port="$tcp_port"
-		    		uci set firewall.easytier_tcp_udp.enabled="1"
-		 	fi
-		 	if [ ! -z "$udp_port" ] ; then
-		      		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_udp 放行UDP端口 ${udp_port} " >>/tmp/easytier.log
-                      		uci -q delete firewall.easytier_udp
-		      		uci set firewall.easytier_udp=rule
-		      		uci set firewall.easytier_udp.name="easytier_udp"
-		      		uci set firewall.easytier_udp.target="ACCEPT"
-		      		uci set firewall.easytier_udp.src="wan"
-		      		uci set firewall.easytier_udp.proto="udp"
-		      		uci set firewall.easytier_udp.dest_port="$udp_port"
-		      		uci set firewall.easytier_udp.enabled="1"
-	           	fi
-                 	if [ ! -z "$wss_port" ] ; then
-		   		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_wss 放行端口 ${wss_port} " >>/tmp/easytier.log
-		    		uci -q delete firewall.easytier_wss
-		    		uci set firewall.easytier_wss=rule
-		    		uci set firewall.easytier_wss.name="easytier_wss"
-		    		uci set firewall.easytier_wss.target="ACCEPT"
-		    		uci set firewall.easytier_wss.src="wan"
-		    		uci set firewall.easytier_wss.proto="tcp"
-		    		uci set firewall.easytier_wss.dest_port="$wss_port"
-		    		uci set firewall.easytier_wss.enabled="1"
-		 	fi
-                   	if [ ! -z "$ws_port" ] ; then
-		    		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_ws 放行端口 ${ws_port} " >>/tmp/easytier.log
-		    		uci -q delete firewall.easytier_ws
-		    		uci set firewall.easytier_ws=rule
-		    		uci set firewall.easytier_ws.name="easytier_ws"
-		   		uci set firewall.easytier_ws.target="ACCEPT"
-		    		uci set firewall.easytier_ws.src="wan"
-		    		uci set firewall.easytier_ws.proto="tcp"
-		    		uci set firewall.easytier_ws.dest_port="$ws_port"
-		    		uci set firewall.easytier_ws.enabled="1"
-		   	fi
-                   	if [ ! -z "$wg_port" ] ; then
-		    		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_wg 放行端口 ${wg_port} " >>/tmp/easytier.log
-		    		uci -q delete firewall.easytier_wg
-		    		uci set firewall.easytier_wg=rule
-		    		uci set firewall.easytier_wg.name="easytier_wg"
-		    		uci set firewall.easytier_wg.target="ACCEPT"
-		    		uci set firewall.easytier_wg.src="wan"
-		    		uci set firewall.easytier_wg.proto="udp"
-		    		uci set firewall.easytier_wg.dest_port="$wg_port"
-		    		uci set firewall.easytier_wg.enabled="1"
-		   	fi
-		   	if [ ! -z "$quic_port" ] ; then
-		    		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_quic 放行端口 ${quic_port} " >>/tmp/easytier.log
-		    		uci -q delete firewall.easytier_quic
-		    		uci set firewall.easytier_quic=rule
-		    		uci set firewall.easytier_quic.name="easytier_quic"
-		    		uci set firewall.easytier_quic.target="ACCEPT"
-		    		uci set firewall.easytier_quic.src="wan"
-		    		uci set firewall.easytier_quic.proto="tcp udp"
-		    		uci set firewall.easytier_quic.dest_port="$quic_port"
-		    		uci set firewall.easytier_quic.enabled="1"
-		   	fi
-                
-		[ -z "$tunname" ] && tunname="tun0"
-		
-		# Check if auto_config_interface is enabled
-		if [ "$auto_config_interface" = "1" ]; then
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 自动网络接口配置已启用" >>/tmp/easytier.log
-                	uci -q delete network.EasyTier >/dev/null 2>&1
-		        if [ -z "$(uci -q get network.EasyTier)" ];  then				
-			       uci set network.EasyTier='interface'
-                       		if [ -z "$ipaddr" ]; then
-						uci set network.EasyTier.proto='none'
-					else
-						uci set network.EasyTier.proto='static'
-						uci set network.EasyTier.ipaddr=$ipaddr
-						[ -z "$interface_netmask" ] && interface_netmask="255.0.0.0"
-						uci set network.EasyTier.netmask="$interface_netmask"
-			       		fi
-			       		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加网络接口 EasyTier 绑定虚拟接口 ${tunname}，子网掩码: ${interface_netmask:-255.0.0.0}" >>/tmp/easytier.log
-                       		uci set network.EasyTier.device="$tunname"
-                       		uci set network.EasyTier.ifname="$tunname"
-			fi
-			if [ -z "$(uci -q get firewall.easytierzone)" ];  then
-					echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则，放行网络接口 EasyTier 允许出入转发，开启IP动态伪装 MSS钳制" >>/tmp/easytier.log
-					uci set firewall.easytierzone='zone'
-					uci set firewall.easytierzone.input='ACCEPT'
-					uci set firewall.easytierzone.output='ACCEPT'
-					uci set firewall.easytierzone.forward='ACCEPT'
-					uci set firewall.easytierzone.masq='1'
-                                	uci set firewall.easytierzone.mtu_fix='1'
-					uci set firewall.easytierzone.name='EasyTier'
-					uci set firewall.easytierzone.network='EasyTier'
-			fi
-		else
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 自动网络接口配置已禁用，不创建网络接口" >>/tmp/easytier.log
-			uci -q delete network.EasyTier >/dev/null 2>&1
-			uci -q delete firewall.easytierzone >/dev/null 2>&1
-		fi
-		
-		et_forward="$(uci -q get easytier.@easytier[0].et_forward)"
-		if [ "${et_forward//etfwlan/}" != "$et_forward" ]; then
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 允许从虚拟网络 EasyTier 到局域网 lan 的流量" >>/tmp/easytier.log
-			uci set firewall.easytierfwlan=forwarding
-			uci set firewall.easytierfwlan.dest='lan'
-			uci set firewall.easytierfwlan.src='EasyTier'
-		else
-			uci -q delete firewall.easytierfwlan
-		fi
-		if [ "${et_forward//etfwwan/}" != "$et_forward" ]; then
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 允许从虚拟网络 EasyTier 到广域网 wan 的流量" >>/tmp/easytier.log
-			uci set firewall.easytierfwwan=forwarding
-			uci set firewall.easytierfwwan.dest='wan'
-			uci set firewall.easytierfwwan.src='EasyTier'
-		else
-			uci -q delete firewall.easytierfwwan
-		fi
-                if [ "${et_forward//lanfwet/}" != "$et_forward" ]; then
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 允许从局域网 lan 到虚拟网络 EasyTier 的流量" >>/tmp/easytier.log
-			uci set firewall.lanfweasytier=forwarding
-			uci set firewall.lanfweasytier.dest='EasyTier'
-			uci set firewall.lanfweasytier.src='lan'
-		else
-			uci -q delete firewall.lanfweasytier
-		fi
-                if [ "${et_forward//wanfwet/}" != "$et_forward" ]; then
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 允许从广域网 wan 到虚拟网络 EasyTier 的流量" >>/tmp/easytier.log
-			uci set firewall.wanfweasytier=forwarding
-			uci set firewall.wanfweasytier.dest='EasyTier'
-			uci set firewall.wanfweasytier.src='wan'
-		else
-			uci -q delete firewall.wanfweasytier
-		fi
-}
 
+# 启动 EasyTier 核心程序：准备可执行文件、生成启动参数并通过 procd 托管运行
 start_et() {
-                easytierbin="$(uci -q get easytier.@easytier[0].easytierbin)"
-		[ -z "$easytierbin" ] && easytierbin="/usr/bin/easytier-core" && uci -q set easytier.@easytier[0].easytierbin=/usr/bin/easytier-core
-                etcmd="$(uci -q get easytier.@easytier[0].etcmd)"
-                echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : easytier-core_${cpucore}开始启动" >>/tmp/easytier.log
-                path=$(dirname "$easytierbin")
+        easytierbin="/usr/bin/easytier-core"
+		easytier_log "easytier-core_${cpucore}开始启动"
+		path=$(dirname "$easytierbin")
                 
-                if [ ! -f "$easytierbin" ] && [ "$size" -lt 5000 ] && [ ! -z "$size" ] ; then
-                    echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 自定义程序路径的可用空间不足，当前可用空间剩余${size}kb,自动切换为内存/tmp/easytier-core" >>/tmp/easytier.log
-                    sed -i "/easytierbin/c option easytierbin '/tmp/easytier-core' " /etc/config/easytier 
-                    easytierbin=/tmp/easytier-core
-                fi
-                if [ -f "$easytierbin" ] ; then
+        # 确保具备可执行权限
+		if [ -f "$easytierbin" ] ; then
 			if [ ! -x "$easytierbin" ] ; then
 				chmod +x "$easytierbin" 
-                		chmod +x ${path}/easytier-cli
+            	chmod +x ${path}/easytier-cli
 			fi
 		fi
+
+		# 检测可执行程序是否正常
 		if [ ! -f "$easytierbin" ] || [ "$(($($easytierbin -h 2>&1 | wc -l)))" -lt 3 ] ; then
-			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : $easytierbin 不存在或程序不完整，开始在线下载..." >>/tmp/easytier.log
-                	check_bin
+			easytier_log "$easytierbin 不存在或程序不完整，请重新刷写固件或手动上传程序"
+			return 1
 		fi
-                
-                ver="$($easytierbin -V | awk {'print $2'} | tr -d '~')"
-                [ ! -z "$ver" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : ${easytierbin}当前版本号-${ver} " >>/tmp/easytier.log
-                pgrep -f easytier_check | xargs kill -9 >/dev/null 2>&1
+
+		ver="$($easytierbin -V | awk {'print $2'} | tr -d '~')"
+		[ ! -z "$ver" ] && easytier_log "${easytierbin}当前版本号-${ver} "
 		
-                ps | grep 'easytier-core' | grep -v grep | awk '{print $1}' | xargs kill >/dev/null 2>&1
-                ps | grep 'easytier-core' | grep -v grep | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1
-			get_etconfig
-          	if [ "$etcmd" = "config" ] ; then 
-			#配置文件启动方式
-                	check_config  
-         	else
-			procd_open_instance "easytier_core"
-			get_tz
-			[ -z "$SET_TZ" ] || procd_set_param env TZ="$SET_TZ"
-			core_cmd=""
-			if [ "$etcmd" = "etcmd" ] ; then
-				#默认方式启动
-				[ -z "$network_name" ] || core_cmd="${core_cmd} --network-name $(shell_quote "$network_name")"
-				[ -z "$network_secret" ] || core_cmd="${core_cmd} --network-secret $(shell_quote "$network_secret")"
-				[ -z "$ipaddr" ] || core_cmd="${core_cmd} -i $ipaddr"
-				[ -z "$ip6addr" ] || core_cmd="${core_cmd} --ipv6 $ip6addr"
-				[ "$ip_dhcp" = "0" ] || core_cmd="${core_cmd} -d"
-				if [ ! -z "$peeradd" ] ; then
-                  			if [[ "$(grep "list peeradd" /etc/config/easytier | awk '{print $3}' | wc -l ) " -eq 1 ]]; then
-                    				core_cmd="${core_cmd} -p $peeradd"
-                  			else
-                    				for peeraddr in $(cat /etc/config/easytier | grep 'list peeradd'  | awk -F 'list peeradd' '{print $2}' | sed "s/'/\n/g" | tr -d " ' "); do
-                    					core_cmd="${core_cmd} -p $peeraddr"
-                   				done
-                   			fi
-                		fi
-                		if [ ! -z "$proxy_network" ] ; then
-                  			if [[ "$(grep "list proxy_network" /etc/config/easytier | awk '{print $3}' | wc -l ) " -eq 1 ]]; then
-                    				core_cmd="${core_cmd} -n $proxy_network"
-                  			else
-                    				for proxy_networks in $(cat /etc/config/easytier | grep 'list proxy_network'  | awk -F 'list proxy_network' '{print $2}' | sed "s/'/\n/g" | tr -d " ' "); do
-                    					core_cmd="${core_cmd} -n $proxy_networks"
-                   				done
-                   			fi
-                		fi
-                		if [ ! -z "$exit_nodes" ] ; then
-                  			if [[ "$(grep "list exit_nodes" /etc/config/easytier | awk '{print $3}' | wc -l ) " -eq 1 ]]; then
-                    				core_cmd="${core_cmd} --exit-nodes $exit_nodes"
-                  			else
-                    				for exit_nodeadds in $(cat /etc/config/easytier | grep 'list exit_nodes'  | awk -F 'list exit_nodes' '{print $2}' | sed "s/'/\n/g" | tr -d " ' "); do
-                    					core_cmd="${core_cmd} --exit-nodes $exit_nodeadds"
-                   				done
-                   			fi
-                		fi
-                		if [ ! -z "$manual_routes" ] ; then
-                  			if [[ "$(grep "list manual_routes" /etc/config/easytier | awk '{print $3}' | wc -l ) " -eq 1 ]]; then
-                    				core_cmd="${core_cmd} --manual-routes $manual_routes"
-                  			else
-                    				for manual_routeadds in $(cat /etc/config/easytier | grep 'list manual_routes'  | awk -F 'list manual_routes' '{print $2}' | sed "s/'/\n/g" | tr -d " ' "); do
-                    					core_cmd="${core_cmd} --manual-routes $manual_routeadds"
-                   				done
-                   			fi
-                		fi
-                		if [ "$relay_network" = "1" ] ; then
-                			if [ ! -z "$whitelist" ] ; then
-                  				if [[ "$(grep "list whitelist" /etc/config/easytier | awk '{print $3}' | wc -l ) " -eq 1 ]]; then
-                    					core_cmd="${core_cmd} --relay-network-whitelist $whitelist"
-                  				else
-                    					for whitelists in $(cat /etc/config/easytier | grep 'list whitelist'  | awk -F 'list whitelist' '{print $2}' | sed "s/'/\n/g" | tr -d " ' "); do
-                    						core_cmd="${core_cmd} --relay-network-whitelist $whitelists"
-                   					done
-                   				fi
-                   			else
-                   				core_cmd="${core_cmd} --relay-network-whitelist"
-                			fi
-                		fi
-				if [ ! -z "$mapped_listeners" ] ; then
-                  			if [[ "$(grep "list mapped_listeners" /etc/config/easytier | awk '{print $3}' | wc -l ) " -eq 1 ]]; then
-                    				core_cmd="${core_cmd} --mapped-listeners $mapped_listeners"
-                  			else
-                    				for mapped_listener in $(cat /etc/config/easytier | grep 'list mapped_listeners'  | awk -F 'list mapped_listeners' '{print $2}' | sed "s/'/\n/g" | tr -d " ' "); do
-                    					core_cmd="${core_cmd} --mapped-listeners $mapped_listener"
-                   				done
-                   			fi
-                		fi
-                		if [ ! -z "$port_forward" ] ; then
-                  			if [[ "$(grep "list port_forward" /etc/config/easytier | awk '{print $3}' | wc -l ) " -eq 1 ]]; then
-                    				core_cmd="${core_cmd} --port-forward $port_forward"
-                  			else
-                    				for port_forwards in $(cat /etc/config/easytier | grep 'list port_forward'  | awk -F 'list port_forward' '{print $2}' | sed "s/'/\n/g" | tr -d " ' "); do
-                    					core_cmd="${core_cmd} --port-forward $port_forwards"
-                   				done
-                   			fi
-                		fi
-				[ -z "$rpc_portal" ] || core_cmd="${core_cmd} -r $rpc_portal"
-				[ -z "$rpc_portal_whitelist" ] || core_cmd="${core_cmd} --rpc-portal-whitelist $rpc_portal_whitelist"
-				[ -z "$tcp_port" ] || core_cmd="${core_cmd} -l tcp:$tcp_port"
-				[ -z "$tcp_port" ] || core_cmd="${core_cmd} -l udp:$tcp_port"
-				[ -z "$ws_port" ] || core_cmd="${core_cmd} -l ws:$ws_port"
-				[ -z "$wss_port" ] || core_cmd="${core_cmd} -l wss:$wss_port"
-				[ -z "$wg_port" ] || core_cmd="${core_cmd} -l wg:$wg_port"
-				[ -z "$quic_port" ] || core_cmd="${core_cmd} -l quic:$quic_port"
-                		[ -z "$external_node" ] || core_cmd="${core_cmd} -e $external_node"
-				[ "$listenermode" = "ON" ] || core_cmd="${core_cmd} --no-listener"
-				[ -z "$desvice_name" ] || core_cmd="${core_cmd} --hostname $(shell_quote "$desvice_name")"
-				[ -z "$instance_name" ] || core_cmd="${core_cmd} -m $instance_name"
-				[ -z "$vpn_portal" ] || core_cmd="${core_cmd} --vpn-portal $vpn_portal"
-				[ -z "$mtu" ] || core_cmd="${core_cmd} --mtu $mtu"
-				[ "$default_protocol" = "-" ] || core_cmd="${core_cmd} --default-protocol $default_protocol"
-				[ -z "$tunname" ] || core_cmd="${core_cmd} --dev-name $tunname"
-				[ "$disable_encryption" = "0" ] || core_cmd="${core_cmd} -u"
-				[ "$multi_thread" = "0" ] || core_cmd="${core_cmd} --multi-thread"
-				[ -z "$multi_thread_count" ] || core_cmd="${core_cmd} --multi-thread-count $multi_thread_count"
-				[ "$no_tun" = "0" ] || core_cmd="${core_cmd} --no-tun"
-				[ "$smoltcp" = "0" ] || core_cmd="${core_cmd} --use-smoltcp"
-				[ "$disable_ipv6" = "0" ] || core_cmd="${core_cmd} --disable-ipv6"
-				[ "$latency_first" = "0" ] || core_cmd="${core_cmd} --latency-first"
-				[ "$exit_node" = "0" ] || core_cmd="${core_cmd} --enable-exit-node"
-              	  		[ "$disable_p2p" = "0" ] || core_cmd="${core_cmd} --disable-p2p"
-                		[ "$relay_all" = "0" ] || core_cmd="${core_cmd} --relay-all-peer-rpc"
-                		[ -z "$socks_port" ] || core_cmd="${core_cmd} --socks5 $socks_port"
-				[ "$comp" = "none" ] || core_cmd="${core_cmd} --compression $comp"
-				[ "$bind_device" = "0" ] || core_cmd="${core_cmd} --bind-device true"
-				[ "$bind_device" = "1" ] || core_cmd="${core_cmd} --bind-device false"
-				[ "$kcp_proxy" = "0" ] || core_cmd="${core_cmd} --enable-kcp-proxy"
-				[ "$kcp_input" = "0" ] || core_cmd="${core_cmd} --disable-kcp-input"
-				[ "$proxy_forward" = "0" ] || core_cmd="${core_cmd} --proxy-forward-by-system"
-				[ "$accept_dns" = "0" ] || core_cmd="${core_cmd} --accept-dns true"
-				[ "$private_mode" = "0" ] || core_cmd="${core_cmd} --private-mode true"
-				[ "$quic_proxy" = "0" ] || core_cmd="${core_cmd} --enable-quic-proxy"
-				[ "$quic_input" = "0" ] || core_cmd="${core_cmd} --disable-quic-input"
-				[ -z "$foreign_relay_bps_limit" ] || core_cmd="${core_cmd} --foreign-relay-bps-limit $foreign_relay_bps_limit"
-				if [ -n "$encryption_algorithm" ] && [ "$encryption_algorithm" != "aes-gcm" ]; then
-					core_cmd="${core_cmd} --encryption-algorithm ${encryption_algorithm}"
-				fi
-				[ "$p2p_only" = "0" ] || core_cmd="${core_cmd} --p2p-only"
-				[ "$disable_tcp" = "0" ] || core_cmd="${core_cmd} --disable-tcp-hole-punching"
-				[ "$disable_udp" = "0" ] || core_cmd="${core_cmd} --disable-udp-hole-punching"
-				[ "$disable_sym" = "0" ] || core_cmd="${core_cmd} --disable-sym-hole-punching"
-				[ "$disable_relay_kcp" = "0" ] || core_cmd="${core_cmd} --disable-relay-kcp true"
-				[ "$relay_kcp" = "0" ] || core_cmd="${core_cmd} --enable-relay-foreign-network-kcp true"
-				[ -z "$udp_white_port" ] || core_cmd="${core_cmd} --udp-whitelist $udp_white_port"
-				[ -z "$tcp_white_port" ] || core_cmd="${core_cmd} --tcp-whitelist $tcp_white_port"
-				if [ -n "$extra_args" ] ; then
-					while IFS= read -r extra_arg; do
-						[ -n "$extra_arg" ] && core_cmd="${core_cmd} $extra_arg"
-					done <<EOF
-$(sed -n "s/^[[:space:]]*list[[:space:]]\\+extra_args[[:space:]]\\+'\\(.*\\)'[[:space:]]*$/\\1/p" /etc/config/easytier)
-EOF
-				fi
-				
-				echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 运行 ${easytierbin} ${core_cmd} --console-log-level ${log}" >>/tmp/easytier.log
-				
-		
-	     		fi
-			if [ "$etcmd" = "web" ] ; then
-				#WEB控制台启动
-				echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 运行 ${easytierbin} -w ${web_config}" >>/tmp/easytier.log
-				[ -f /etc/easytier/et_machine_id ] || touch /etc/easytier/et_machine_id
-				if [ ! -s /etc/easytier/et_machine_id ]; then
-					cat /proc/sys/kernel/random/uuid > /etc/easytier/et_machine_id
-					echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 生成新的 UUID 到 /etc/easytier/et_machine_id" >>/tmp/easytier.log
-				fi
-				et_uuid="$(cat /etc/easytier/et_machine_id | tr -d ' \n')"
-				[ -z "$et_uuid" ] || core_cmd="${core_cmd} --machine-id $et_uuid"
-				[ -z "$web_config" ] || core_cmd="${core_cmd} -w $web_config"
-				[ -z "$desvice_name" ] || core_cmd="${core_cmd} --hostname $(shell_quote "$desvice_name")"
+		# 干掉旧进程
+		pgrep -f '/usr/share/easytier/check.sh' | xargs kill -9 >/dev/null 2>&1
+		ps | grep 'easytier-core' | grep -v grep | awk '{print $1}' | xargs kill >/dev/null 2>&1
+		ps | grep 'easytier-core' | grep -v grep | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1
+
+		get_etconfig
+
+		# 监听模式且未配置任何监听端口时，使用默认监听端口
+		if [ "$listenermode" = "ON" ] ; then
+			if [ -z "$tcp_port" ] && [ -z "$ws_port" ] && [ -z "$wss_port" ] && [ -z "$wg_port" ] ; then
+				tcp_port="11010"
+				ws_port="11011"
+				wss_port="11012"
+				wg_port="11011"
 			fi
-	     		procd_set_param command /bin/sh -c "
-			cd /tmp ; ${easytierbin} ${core_cmd} --console-log-level ${log} >> /tmp/easytier.log 2>&1 &
-			ET_CORE_PID=\$!
-			{
-			while true; do
-				LOG_SIZE=\$(ls -l /tmp/easytier.log | awk '{print int(\$5/1024)}')
-				if [ \$LOG_SIZE -gt 5120 ]; then
-					tail -n 500 /tmp/easytier.log > /tmp/easytier.log.tmp
-					mv /tmp/easytier.log.tmp /tmp/easytier.log
-				fi
-				sleep 300
-			done
-			} &
-			LOG_MANAGEMENT_PID=\$!
-			trap \"kill -TERM \$ET_CORE_PID; kill -TERM \$LOG_MANAGEMENT_PID; exit\" SIGINT SIGTERM EXIT
-			wait \$ET_CORE_PID
-		   	"
-        	fi
+		fi
+
+		procd_open_instance "easytier_core"
+		get_tz
+		[ -z "$SET_TZ" ] || procd_set_param env TZ="$SET_TZ"
+
+		core_cmd=""
+		# 虚拟网络名称
+		[ -z "$network_name" ] || core_cmd="${core_cmd} --network-name $(shell_quote "$network_name")"
+		# 虚拟网络密钥
+		[ -z "$network_secret" ] || core_cmd="${core_cmd} --network-secret $(shell_quote "$network_secret")"
+		# 本机虚拟网络 IPv4 地址
+		[ -z "$ipaddr" ] || core_cmd="${core_cmd} -i $ipaddr"
+		# 本机虚拟网络 IPv6 地址
+		[ -z "$ip6addr" ] || core_cmd="${core_cmd} --ipv6 $ip6addr"
+		# 是否启用 DHCP 自动分配虚拟 IP
+		[ "$ip_dhcp" = "0" ] || core_cmd="${core_cmd} -d"
+
+		# 对端节点地址列表
+		for peeraddr in $peeradd; do
+			core_cmd="${core_cmd} -p $peeraddr"
+		done
+
+		# 子网代理列表,让当前路由器把自身所在的某个局域网网段通过 EasyTier 发布出去，使虚拟网络中的其他节点可以通过 EasyTier 访问该局域网内的设备
+		for proxy_networks in $proxy_network; do
+			core_cmd="${core_cmd} -n $proxy_networks"
+		done
+		
+		# 出口节点列表
+		# - 当 EasyTier 网络中某个节点启用了`exit_node` （即启动参数`--enable-exit-node` ）后，该节点可以作为出口节点，转发其他节点的流量；
+		# - 本节点配置`exit_nodes` 后，会通过`--exit-nodes <虚拟IPv4>` 告诉`easytier-core` ：将默认/出网流量转发到这些出口节点；
+		for exit_nodeaddr in $exit_nodes; do
+			core_cmd="${core_cmd} --exit-nodes $exit_nodeaddr"
+		done
+                		
+		# 手动路由列表, 手动指定 EasyTier 使用的路由网段，启用后不再自动接受对端节点通过`proxy_network` 或 WireGuard 传播过来的路由
+		for manual_route in $manual_routes; do
+			core_cmd="${core_cmd} --manual-routes $manual_route"
+		done
+
+		# 中继网络白名单列表
+		# - EasyTier 节点之间建立 P2P 失败时，其他节点可以作为中继（relay）帮忙转发流量
+		# - 一个节点可能加入多个 EasyTier 虚拟网络，通过白名单可以规定本节点只为哪些网络做中继，避免给不认识的网络白白转发流量
+		# - 白名单匹配的是 网络名称（network_name）的通配符字符串 ，不是 IP 网
+		if [ "$relay_network" = "1" ] ; then
+			if [ -n "$whitelist" ] ; then
+				for whitelist_item in $whitelist; do
+					core_cmd="${core_cmd} --relay-network-whitelist $whitelist_item"
+				done
+			else
+				core_cmd="${core_cmd} --relay-network-whitelist"
+			fi
+		fi
+
+		# 公网地址映射列表, 让其他节点可通过该地址连接本节点
+		for mapped_listener in $mapped_listeners; do
+			core_cmd="${core_cmd} --mapped-listeners $mapped_listener"
+		done
+
+		# 端口转发列表,把本机的一个本地端口映射到 EasyTier 虚拟网络中某个节点的服务端口 ，相当于为虚拟网络里的服务提供一个本地入口
+		for port_forward_item in $port_forward; do
+			core_cmd="${core_cmd} --port-forward $port_forward_item"
+		done
+
+		# RPC 管理门户地址/端口（UCI: rpc_portal），供 easytier-cli 查询状态，追加 -r 参数
+		[ -z "$rpc_portal" ] || core_cmd="${core_cmd} -r $rpc_portal"
+		# 允许访问 RPC 门户的地址白名单（UCI: rpc_portal_whitelist），追加 --rpc-portal-whitelist 参数
+		[ -z "$rpc_portal_whitelist" ] || core_cmd="${core_cmd} --rpc-portal-whitelist $rpc_portal_whitelist"
+		# TCP 监听端口（UCI: tcp_port），追加 -l tcp:<端口> 参数
+		[ -z "$tcp_port" ] || core_cmd="${core_cmd} -l tcp:$tcp_port"
+		# UDP 监听端口，复用 tcp_port 配置值，追加 -l udp:<端口> 参数
+		[ -z "$tcp_port" ] || core_cmd="${core_cmd} -l udp:$tcp_port"
+		# WebSocket 监听端口（UCI: ws_port），追加 -l ws:<端口> 参数
+		[ -z "$ws_port" ] || core_cmd="${core_cmd} -l ws:$ws_port"
+		# WSS（TLS WebSocket）监听端口（UCI: wss_port），追加 -l wss:<端口> 参数
+		[ -z "$wss_port" ] || core_cmd="${core_cmd} -l wss:$wss_port"
+		# WireGuard 兼容监听端口（UCI: wg_port），追加 -l wg:<端口> 参数
+		[ -z "$wg_port" ] || core_cmd="${core_cmd} -l wg:$wg_port"
+		# QUIC 监听端口（UCI: quic_port），追加 -l quic:<端口> 参数
+		[ -z "$quic_port" ] || core_cmd="${core_cmd} -l quic:$quic_port"
+		# 公共共享节点地址（UCI: external_node），用于发现其他节点，追加 -e 参数
+		[ -z "$external_node" ] || core_cmd="${core_cmd} -e $external_node"
+		# 监听模式（UCI: listenermode），非 ON 时追加 --no-listener，表示仅主动连接不监听端口
+		[ "$listenermode" = "ON" ] || core_cmd="${core_cmd} --no-listener"
+		# 节点主机名（UCI: desvice_name），追加 --hostname 参数
+		[ -z "$desvice_name" ] || core_cmd="${core_cmd} --hostname $(shell_quote "$desvice_name")"
+		# 实例名称（UCI: instance_name），用于区分同机多实例，追加 -m 参数
+		[ -z "$instance_name" ] || core_cmd="${core_cmd} -m $instance_name"
+		# VPN 门户地址（UCI: vpn_portal），允许客户端接入虚拟网络，追加 --vpn-portal 参数
+		[ -z "$vpn_portal" ] || core_cmd="${core_cmd} --vpn-portal $vpn_portal"
+		# 虚拟 TUN 网卡 MTU（UCI: mtu），追加 --mtu 参数
+		[ -z "$mtu" ] || core_cmd="${core_cmd} --mtu $mtu"
+		# 默认传输协议（UCI: default_protocol），值为 - 时跳过，否则追加 --default-protocol 参数
+		[ "$default_protocol" = "-" ] || core_cmd="${core_cmd} --default-protocol $default_protocol"
+		# 虚拟 TUN 网卡名称（UCI: tunname），追加 --dev-name 参数
+		[ -z "$tunname" ] || core_cmd="${core_cmd} --dev-name $tunname"
+		# 是否禁用加密（UCI: disable_encryption），非 0 时追加 -u 参数
+		[ "$disable_encryption" = "0" ] || core_cmd="${core_cmd} -u"
+		# 是否启用多线程（UCI: multi_thread），非 0 时追加 --multi-thread 参数
+		[ "$multi_thread" = "0" ] || core_cmd="${core_cmd} --multi-thread"
+		# 多线程数量（UCI: multi_thread_count），追加 --multi-thread-count 参数
+		[ -z "$multi_thread_count" ] || core_cmd="${core_cmd} --multi-thread-count $multi_thread_count"
+		# 是否禁用 TUN 设备（UCI: no_tun），非 0 时追加 --no-tun 参数
+		[ "$no_tun" = "0" ] || core_cmd="${core_cmd} --no-tun"
+		# 是否使用用户态 TCP/IP 栈（UCI: smoltcp），非 0 时追加 --use-smoltcp 参数
+		[ "$smoltcp" = "0" ] || core_cmd="${core_cmd} --use-smoltcp"
+		# 是否禁用 IPv6（UCI: disable_ipv6），非 0 时追加 --disable-ipv6 参数
+		[ "$disable_ipv6" = "0" ] || core_cmd="${core_cmd} --disable-ipv6"
+		# 是否优先最低延迟路径（UCI: latency_first），非 0 时追加 --latency-first 参数
+		[ "$latency_first" = "0" ] || core_cmd="${core_cmd} --latency-first"
+		# 是否启用出口节点（UCI: exit_node），非 0 时追加 --enable-exit-node 参数
+		[ "$exit_node" = "0" ] || core_cmd="${core_cmd} --enable-exit-node"
+		# 是否禁用 P2P 通信（UCI: disable_p2p），非 0 时追加 --disable-p2p 参数
+		[ "$disable_p2p" = "0" ] || core_cmd="${core_cmd} --disable-p2p"
+		# 是否转发所有节点的 RPC 包（UCI: relay_all），非 0 时追加 --relay-all-peer-rpc 参数
+		[ "$relay_all" = "0" ] || core_cmd="${core_cmd} --relay-all-peer-rpc"
+		# SOCKS5 代理端口（UCI: socks_port），追加 --socks5 参数
+		[ -z "$socks_port" ] || core_cmd="${core_cmd} --socks5 $socks_port"
+		# 压缩算法（UCI: comp），非 none 时追加 --compression 参数
+		[ "$comp" = "none" ] || core_cmd="${core_cmd} --compression $comp"
+		# 是否绑定物理网卡（UCI: bind_device），值为 1 时追加 --bind-device true
+		[ "$bind_device" = "0" ] || core_cmd="${core_cmd} --bind-device true"
+		# 是否绑定物理网卡（UCI: bind_device），值为 0 时追加 --bind-device false
+		[ "$bind_device" = "1" ] || core_cmd="${core_cmd} --bind-device false"
+		# 是否启用 KCP 代理（UCI: kcp_proxy），非 0 时追加 --enable-kcp-proxy 参数
+		[ "$kcp_proxy" = "0" ] || core_cmd="${core_cmd} --enable-kcp-proxy"
+		# 是否禁止其他节点使用 KCP 代理连接本节点（UCI: kcp_input），非 0 时追加 --disable-kcp-input 参数
+		[ "$kcp_input" = "0" ] || core_cmd="${core_cmd} --disable-kcp-input"
+		# 是否使用系统内核转发子网代理流量（UCI: proxy_forward），非 0 时追加 --proxy-forward-by-system 参数
+		[ "$proxy_forward" = "0" ] || core_cmd="${core_cmd} --proxy-forward-by-system"
+		# 是否启用 Magic DNS（UCI: accept_dns），非 0 时追加 --accept-dns true 参数
+		[ "$accept_dns" = "0" ] || core_cmd="${core_cmd} --accept-dns true"
+		# 是否启用私有模式（UCI: private_mode），非 0 时追加 --private-mode true 参数
+		[ "$private_mode" = "0" ] || core_cmd="${core_cmd} --private-mode true"
+		# 是否启用 QUIC 代理（UCI: quic_proxy），非 0 时追加 --enable-quic-proxy 参数
+		[ "$quic_proxy" = "0" ] || core_cmd="${core_cmd} --enable-quic-proxy"
+		# 是否禁止其他节点使用 QUIC 代理连接本节点（UCI: quic_input），非 0 时追加 --disable-quic-input 参数
+		[ "$quic_input" = "0" ] || core_cmd="${core_cmd} --disable-quic-input"
+		# 跨网络中继带宽上限（UCI: foreign_relay_bps_limit），追加 --foreign-relay-bps-limit 参数
+		[ -z "$foreign_relay_bps_limit" ] || core_cmd="${core_cmd} --foreign-relay-bps-limit $foreign_relay_bps_limit"
+		# 加密算法（UCI: encryption_algorithm），非空且不是默认 aes-gcm 时追加 --encryption-algorithm 参数
+		if [ -n "$encryption_algorithm" ] && [ "$encryption_algorithm" != "aes-gcm" ]; then
+			core_cmd="${core_cmd} --encryption-algorithm ${encryption_algorithm}"
+		fi
+		# 是否仅与已建立 P2P 连接的节点通信（UCI: p2p_only），非 0 时追加 --p2p-only 参数
+		[ "$p2p_only" = "0" ] || core_cmd="${core_cmd} --p2p-only"
+		# 是否禁用 TCP 打洞（UCI: disable_tcp），非 0 时追加 --disable-tcp-hole-punching 参数
+		[ "$disable_tcp" = "0" ] || core_cmd="${core_cmd} --disable-tcp-hole-punching"
+		# 是否禁用 UDP 打洞（UCI: disable_udp），非 0 时追加 --disable-udp-hole-punching 参数
+		[ "$disable_udp" = "0" ] || core_cmd="${core_cmd} --disable-udp-hole-punching"
+		# 是否禁用对称 NAT 的 UDP 打洞（UCI: disable_sym），非 0 时追加 --disable-sym-hole-punching 参数
+		[ "$disable_sym" = "0" ] || core_cmd="${core_cmd} --disable-sym-hole-punching"
+		# 是否禁用中继 KCP 数据包（UCI: disable_relay_kcp），非 0 时追加 --disable-relay-kcp true 参数
+		[ "$disable_relay_kcp" = "0" ] || core_cmd="${core_cmd} --disable-relay-kcp true"
+		# 是否允许中继来自外部网络的 KCP 数据包（UCI: relay_kcp），非 0 时追加 --enable-relay-foreign-network-kcp true 参数
+		[ "$relay_kcp" = "0" ] || core_cmd="${core_cmd} --enable-relay-foreign-network-kcp true"
+		# 允许使用的 UDP 端口白名单（UCI: udp_white_port），追加 --udp-whitelist 参数
+		[ -z "$udp_white_port" ] || core_cmd="${core_cmd} --udp-whitelist $udp_white_port"
+		# 允许使用的 TCP 端口白名单（UCI: tcp_white_port），追加 --tcp-whitelist 参数
+		[ -z "$tcp_white_port" ] || core_cmd="${core_cmd} --tcp-whitelist $tcp_white_port"
+		
+		# 额外启动参数列表（UCI: extra_args），非空时原样追加到 core_cmd
+		if [ -n "$extra_args" ] ; then
+			core_cmd="${core_cmd} $extra_args"
+		fi
+				
+		# 记录实际执行的 easytier-core 启动命令
+		easytier_log "运行 ${easytierbin} ${core_cmd} --console-log-level ${log}"
+		# 通过 procd 托管运行核心启动脚本，由独立脚本负责启动核心及日志轮转
+		procd_set_param command /bin/sh /usr/share/easytier/run-core.sh "${easytierbin}" "${core_cmd}" "${log}"
 		
 		procd_set_param limits core="unlimited"
 		procd_set_param limits nofile="1000000 1000000"
@@ -622,52 +307,46 @@ EOF
 		procd_set_param respawn
 		procd_close_instance
 		
-                if [ ! -z "$socks_port" ] ; then
-		    echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_socks5 放行端口 ${socks_port} " >>/tmp/easytier.log
-		    uci -q delete firewall.easytier_socks5
-		    uci set firewall.easytier_socks5=rule
-		    uci set firewall.easytier_socks5.name="easytier_socks5"
-		    uci set firewall.easytier_socks5.target="ACCEPT"
-		    uci set firewall.easytier_socks5.src="wan"
-		    uci set firewall.easytier_socks5.proto="tcp"
-		    uci set firewall.easytier_socks5.dest_port="$socks_port"
-		    uci set firewall.easytier_socks5.enabled="1"
-                fi
-                if [ "$listenermode" = "ON" ] || [ "$etcmd" = "web" ] ; then
-                  	if [ -z "$tcp_port" ] && [ -z "$ws_port" ] && [ -z "$wss_port" ] && [ -z "$wg_port" ] ; then
-                     		tcp_port="11010"
-                    		 ws_port="11011"
-                    		 wss_port="11012"
-                    		 wg_port="11011"
-                  	fi
+		# EasyTier 内置的 SOCKS5 代理服务
+		if [ ! -z "$socks_port" ] ; then
+			socks5_changed=0
+			[ "$(uci -q get firewall.easytier_socks5)" = "rule" ] || { uci -q delete firewall.easytier_socks5; uci set firewall.easytier_socks5=rule; socks5_changed=1; }
+			[ "$(uci -q get firewall.easytier_socks5.name)" = "easytier_socks5" ] || { uci set firewall.easytier_socks5.name="easytier_socks5"; socks5_changed=1; }
+			[ "$(uci -q get firewall.easytier_socks5.target)" = "ACCEPT" ] || { uci set firewall.easytier_socks5.target="ACCEPT"; socks5_changed=1; }
+			[ "$(uci -q get firewall.easytier_socks5.src)" = "wan" ] || { uci set firewall.easytier_socks5.src="wan"; socks5_changed=1; }
+			[ "$(uci -q get firewall.easytier_socks5.proto)" = "tcp" ] || { uci set firewall.easytier_socks5.proto="tcp"; socks5_changed=1; }
+			[ "$(uci -q get firewall.easytier_socks5.dest_port)" = "$socks_port" ] || { uci set firewall.easytier_socks5.dest_port="$socks_port"; socks5_changed=1; }
+			[ "$(uci -q get firewall.easytier_socks5.enabled)" = "1" ] || { uci set firewall.easytier_socks5.enabled="1"; socks5_changed=1; }
+			[ "$socks5_changed" = "1" ] && easytier_log "添加防火墙规则 easytier_socks5 放行端口 ${socks_port} "
 		fi
+        
 		set_firewall 
-		sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
-                [ ! -z "$checkip" ] && check
-                echo `date +%s` > /tmp/easytier_time
-		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 启动完成!" >>/tmp/easytier.log
+		
+		[ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = "1" ] || sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+		
+		[ "$check" = "1" ] && [ -n "$checkip" ] && check
+		echo `date +%s` > /tmp/easytier_time
+		
+		easytier_log "启动完成!"
 }
 
+# 启动 EasyTier Web 管理服务并通过 procd 托管运行
 start_web() {
 	webbin="$(uci -q get easytier.@easytier[0].webbin)"
 	[ -z "$webbin" ] && webbin="/usr/bin/easytier-web" && uci -q set easytier.@easytier[0].webbin=/usr/bin/easytier-web
 	path=$(dirname "$webbin")
 	if [ -f /tmp/easytier-web-embed ] ; then
-		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 找到上传的easytier-web程序，替换${webbin} " >>/tmp/easytierweb.log
+		easytier_log "找到上传的easytier-web程序，替换${webbin} "
 		mv -f /tmp/easytier-web-embed "$webbin"
-	fi
-	if [ ! -f "$webbin" ] || [ "$(($($webbin -h 2>&1 | wc -l)))" -lt 3 ] ; then
-		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : $webbin 不存在或程序不完整，开始在线下载..." >>/tmp/easytierweb.log
-        	check_bin
 	fi
 	if [ -f "$webbin" ] ; then
 		[ ! -x "$webbin" ] && chmod +x "$webbin"
 	fi
 	if [ ! -f "$webbin" ] || [ "$($webbin -h 2>&1 | wc -l)" -lt 3 ] ; then
-		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 未找到${webbin}程序或程序不适配当前架构，请上传安装后再启动！ " >>/tmp/easytierweb.log
+		easytier_log "未找到${webbin}程序或程序不适配当前架构，请上传安装后再启动！ "
 		return 1
 	fi
-	echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 开始启动${webbin} " >>/tmp/easytierweb.log
+	easytier_log "开始启动${webbin} "
 	db_path="$(uci -q get easytier.@easytier[0].web_db_path)"
 	web_protocol="$(uci -q get easytier.@easytier[0].web_protocol)"
 	web_port="$(uci -q get easytier.@easytier[0].web_port)"
@@ -745,110 +424,53 @@ start_web() {
 	if [ "$weblog" != "off" ] ; then
 		web_cmd="${web_cmd} --console-log-level $weblog"	
 	fi
-	procd_set_param command /bin/sh -c "
-		cd /tmp ; ${webbin} ${web_cmd} >> /tmp/easytierweb.log 2>&1 &
-		ET_WEB_PID=\$!
-		{
-			while true; do
-				LOG_SIZE=\$(ls -l /tmp/easytierweb.log | awk '{print int(\$5/1024)}')
-				if [ \$LOG_SIZE -gt 5120 ]; then
-					tail -n 500 /tmp/easytierweb.log > /tmp/easytierweb.log.tmp
-					mv /tmp/easytierweb.log.tmp /tmp/easytierweb.log
-				fi
-				sleep 300
-			done
-		} &
-		LOG_MANAGEMENT_PID=\$!
-		trap \"kill -TERM \$ET_WEB_PID; kill -TERM \$LOG_MANAGEMENT_PID; exit\" SIGINT SIGTERM EXIT
-		wait \$ET_WEB_PID
-	"
+	# 通过 procd 托管运行 Web 启动脚本，由独立脚本负责启动 Web 及日志轮转
+	procd_set_param command /bin/sh /usr/share/easytier/run-web.sh "${webbin}" "${web_cmd}"
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_set_param respawn
 	procd_close_instance
-	if [ ! -z "$web_port" ] && [ "$fw_web" = "1" ] ; then
-		      echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_web 放行服务端口 ${web_port} " >>/tmp/easytierweb.log
-                      uci -q delete firewall.easytier_webserver
-		      uci set firewall.easytier_webserver=rule
-		      uci set firewall.easytier_webserver.name="easytier_webserver"
-		      uci set firewall.easytier_webserver.target="ACCEPT"
-		      uci set firewall.easytier_webserver.src="wan"
-		      uci set firewall.easytier_webserver.proto="tcp udp"
-		      uci set firewall.easytier_webserver.dest_port="$web_port"
-		      uci set firewall.easytier_webserver.enabled="1"
-	fi
-	if [ ! -z "$api_port" ] && [ "$fw_api" = "1" ] ; then
-		      echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_web 放行API端口 ${api_port} " >>/tmp/easytierweb.log
-                      uci -q delete firewall.easytier_webapi
-		      uci set firewall.easytier_webapi=rule
-		      uci set firewall.easytier_webapi.name="easytier_webapi"
-		      uci set firewall.easytier_webapi.target="ACCEPT"
-		      uci set firewall.easytier_webapi.src="wan"
-		      uci set firewall.easytier_webapi.proto="tcp"
-		      uci set firewall.easytier_webapi.dest_port="$api_port"
-		      uci set firewall.easytier_webapi.enabled="1"
-	fi
-	if [ ! -z "$html_port" ] && [ "$fw_api" = "1" ] && [ "$html_port" != "$api_port" ] ; then
-		      echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 添加防火墙规则 easytier_web 放行html端口 ${html_port} " >>/tmp/easytierweb.log
-                      uci -q delete firewall.easytier_webhtml
-		      uci set firewall.easytier_webhtml=rule
-		      uci set firewall.easytier_webhtml.name="easytier_webhtml"
-		      uci set firewall.easytier_webhtml.target="ACCEPT"
-		      uci set firewall.easytier_webhtml.src="wan"
-		      uci set firewall.easytier_webhtml.proto="tcp"
-		      uci set firewall.easytier_webhtml.dest_port="$html_port"
-		      uci set firewall.easytier_webhtml.enabled="1"
-	fi
+	# Web 管理服务防火墙规则（仅当端口或开关变化时写入/更新，未启用时删除旧规则）
+	[ -n "$web_port" ] && [ "$fw_web" = "1" ] && _fw_en=1 || _fw_en=0
+	manage_firewall_rule "easytier_webserver" "ACCEPT" "wan" "tcp udp" "$web_port" "$_fw_en" "添加防火墙规则 easytier_webserver 放行服务端口 ${web_port} "
+	[ -n "$api_port" ] && [ "$fw_api" = "1" ] && _fw_en=1 || _fw_en=0
+	manage_firewall_rule "easytier_webapi" "ACCEPT" "wan" "tcp" "$api_port" "$_fw_en" "添加防火墙规则 easytier_webapi 放行API端口 ${api_port} "
+	[ -n "$html_port" ] && [ "$fw_web" = "1" ] && [ "$html_port" != "$api_port" ] && _fw_en=1 || _fw_en=0
+	manage_firewall_rule "easytier_webhtml" "ACCEPT" "wan" "tcp" "$html_port" "$_fw_en" "添加防火墙规则 easytier_webhtml 放行HTML端口 ${html_port} "
+
 	echo `date +%s` > /tmp/easytierweb_time
-	echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 启动完成！ " >>/tmp/easytierweb.log
+	easytier_log "启动完成！ "
 }
 
+
+# 服务启动入口：识别 CPU 架构，按配置启动 Web 与核心程序并延迟重载网络/防火墙
 start_service() {
 	echo "start.."
-	cputype=$(uname -ms | tr ' ' '_' | tr '[A-Z]' '[a-z]')
-        [ -n "$(echo $cputype | grep -E "linux.*armv.*")" ] && cpucore="arm" 
-        [ -n "$(echo $cputype | grep -E "linux.*armv7.*")" ] && [ -n "$(cat /proc/cpuinfo | grep vfp)" ] && cpucore="armv7" 
-        [ -n "$(echo $cputype | grep -E "linux.*aarch64.*|linux.*armv8.*")" ] && cpucore="aarch64" 
-        [ -n "$(echo $cputype | grep -E "linux.*86.*")" ] && cpucore="i386" 
-        [ -n "$(echo $cputype | grep -E "linux.*86_64.*")" ] && cpucore="x86_64" 
-        if [ -n "$(echo $cputype | grep -E "linux.*mips.*")" ] ; then
-           mipstype=$(echo -n I | hexdump -o 2>/dev/null | awk '{ print substr($2,6,1); exit}') 
-           [ "$mipstype" = "0" ] && cpucore="mips" || cpucore="mipsel" 
-        fi
-        echo "" >/tmp/easytier.log
-	echo "" >/tmp/easytierweb.log
-        size="$(df -k | awk '/\/overlay$/ {sub(/K$/, "", $4); print $4}')"
-	[ -z "$size" ] && size="$(df -kP /usr/bin | awk 'NR==2 {print $(NF-2) }')"
+
+	# CPU 架构
+	cpucore="$(get_cpu_arch)"
+
+	easytier_log_init
+	
 	if [ -z "$(uci -q get easytier.@easytier[0].web_enabled)" ] ; then
 		uci -q set easytier.@easytier[0].web_enabled='0'
 		uci commit easytier
 	fi
+	
 	[ "$(uci -q get easytier.@easytier[0].web_enabled)" = "1" ] && start_web 
 	[ "$(uci -q get easytier.@easytier[0].enabled)" = "1" ] && start_et easytier
 	
 	# 延迟重载网络配置，避免与拨号等网络事件冲突
-	if [ -n "$(uci changes network)" ] || [ -n "$(uci changes firewall)" ]; then
-		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 检测到配置变更，将在5秒后后台重载网络、防火墙... " >>/tmp/easytier.log
-		(
-			sleep 5
-			# 使用锁文件防止重复重载
-			LOCK_FILE="/var/lock/easytier_reload.lock"
-			if [ ! -f "$LOCK_FILE" ]; then
-				touch "$LOCK_FILE"
-				[ -n "$(uci changes network)" ] && uci commit network && /etc/init.d/network reload >/dev/null 2>&1
-				[ -n "$(uci changes firewall)" ] && uci commit firewall && /etc/init.d/firewall reload >/dev/null 2>&1
-				echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 网络配置重载完成 " >>/tmp/easytier.log
-				rm -f "$LOCK_FILE"
-			fi
-		) &
-	fi
+	schedule_config_reload "检测到配置变更，将在5秒后后台重载网络、防火墙... " "网络配置重载完成 "
 
 }
 
+# 停止 EasyTier 核心与 Web 进程，并清理网络、防火墙规则及相关临时文件
 stop_service() {
+		easytier_log_init
 		echo "stop.."
 		if [ "$(uci -q get easytier.@easytier[0].enabled)" = "0" ] ; then
-                	pgrep -f easytier_check | xargs kill -9 >/dev/null 2>&1
+                	pgrep -f '/usr/share/easytier/check.sh' | xargs kill -9 >/dev/null 2>&1
                 	ps | grep 'easytier-core' | grep -v grep | awk '{print $1}' | xargs kill >/dev/null 2>&1
                 	ps | grep 'easytier-core' | grep -v grep | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1
                 	uci -q delete network.EasyTier >/dev/null 2>&1
@@ -867,25 +489,13 @@ stop_service() {
                 	uci -q delete firewall.easytier_wireguard >/dev/null 2>&1
                 	uci -q delete firewall.easytier_socks5 >/dev/null 2>&1
                 	
-                	# 延迟重载，避免与网络事件冲突
-                	if [ -n "$(uci changes network)" ] || [ -n "$(uci changes firewall)" ]; then
-                		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 停止服务，将在5秒后后台重载配置... " >>/tmp/easytier.log
-                		(
-                			sleep 5
-                			LOCK_FILE="/var/lock/easytier_reload.lock"
-                			if [ ! -f "$LOCK_FILE" ]; then
-                				touch "$LOCK_FILE"
-                				[ -n "$(uci changes network)" ] && uci commit network && /etc/init.d/network reload >/dev/null 2>&1
-                				[ -n "$(uci changes firewall)" ] && uci commit firewall && /etc/init.d/firewall reload >/dev/null 2>&1
-                				rm -f "$LOCK_FILE"
-                			fi
-                		) &
-                	fi
+				# 延迟重载，避免与网络事件冲突
+				schedule_config_reload "停止服务，将在5秒后后台重载配置... " ""
                 	
                 	rm -rf /tmp/easytier-cli_peer /tmp/easytier-cli_connector /tmp/easytier-cli_stun /tmp/easytier-cli_route /tmp/easytier-cli_acl >/dev/null 2>&1
                 	rm -rf /tmp/easytier-cli_peer-center /tmp/easytier-cli_vpn-portal /tmp/easytier_cmd /tmp/easytier-cli_node /tmp/easytier-cli_mapped_listener >/dev/null 2>&1
-                	rm -rf /tmp/easytier-*.* /tmp/easytier.log >/dev/null 2>&1
-                	echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : easytier-core 停止运行" >>/tmp/easytier.log
+                	rm -rf /tmp/easytier-*.* >/dev/null 2>&1
+                	easytier_log "easytier-core 停止运行"
 		fi
 		if [ "$(uci -q get easytier.@easytier[0].web_enabled)" = "0" ] ; then
                 	ps | grep 'easytier-web' | grep -v grep | awk '{print $1}' | xargs kill >/dev/null 2>&1
@@ -896,11 +506,13 @@ stop_service() {
 		fi
 }
 
+# 重载服务：依次执行停止和启动流程
 reload_service() {
 	stop
 	start
 }
 
+# 注册 easytier 配置变更时的 procd 重载触发器
 service_triggers() {
 	procd_add_reload_trigger "easytier"
 	#如果WAN网络接口上线则触发重新启动easytier

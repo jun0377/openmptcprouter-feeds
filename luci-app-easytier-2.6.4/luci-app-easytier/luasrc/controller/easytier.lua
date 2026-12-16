@@ -355,7 +355,7 @@ end
 
 function get_log()
     local log = ""
-    local files = {"/tmp/easytier.log"}
+    local files = {"/var/log/easytier.log"}
     for i, file in ipairs(files) do
         if luci.sys.call("[ -f '" .. file .. "' ]") == 0 then
             log = log .. luci.sys.exec("sed 's/\\x1b\\[[0-9;]*m//g' " .. file)
@@ -365,19 +365,19 @@ function get_log()
 end
 
 function get_log_size()
-    local size = luci.sys.exec("[ -f '/tmp/easytier.log' ] && stat -c%s /tmp/easytier.log 2>/dev/null || echo 0")
+    local size = luci.sys.exec("[ -f '/var/log/easytier.log' ] && stat -c%s /var/log/easytier.log 2>/dev/null || echo 0")
     luci.http.prepare_content("application/json")
     luci.http.write_json({size = tonumber(size) or 0})
 end
 
 function get_wlog_size()
-    local size = luci.sys.exec("[ -f '/tmp/easytierweb.log' ] && stat -c%s /tmp/easytierweb.log 2>/dev/null || echo 0")
+    local size = luci.sys.exec("[ -f '/var/log/easytier.log' ] && stat -c%s /var/log/easytier.log 2>/dev/null || echo 0")
     luci.http.prepare_content("application/json")
     luci.http.write_json({size = tonumber(size) or 0})
 end
 
 function clear_log()
-	luci.sys.call("echo '' >/tmp/easytier.log")
+	luci.sys.call("echo '' >/var/log/easytier.log")
 end
 
 local function test_binary(path)
@@ -572,7 +572,7 @@ end
 
 function get_wlog()
     local log = ""
-    local files = {"/tmp/easytierweb.log"}
+    local files = {"/var/log/easytier.log"}
     for i, file in ipairs(files) do
         if luci.sys.call("[ -f '" .. file .. "' ]") == 0 then
             log = log .. luci.sys.exec("sed 's/\\x1b\\[[0-9;]*m//g' " .. file)
@@ -582,7 +582,7 @@ function get_wlog()
 end
 
 function clear_wlog()
-	luci.sys.call("echo '' >/tmp/easytierweb.log")
+	luci.sys.call("echo '' >/var/log/easytier.log")
 end
 
 function clear_version_cache()

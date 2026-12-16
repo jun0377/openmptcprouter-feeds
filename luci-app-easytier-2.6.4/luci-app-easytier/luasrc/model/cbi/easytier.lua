@@ -431,7 +431,7 @@ end
 extra_args:depends("etcmd", "etcmd")
 
 log = s:taboption("general", ListValue, "log", translate("Program Log"),
-        translate("Runtime log is located at /tmp/easytier.log. View it in the log section above.<br>"
+        translate("Runtime log is located at /var/log/easytier.log. View it in the log section above.<br>"
                 .. "Levels: Error < Warning < Info < Debug < Trace"))
 log.default = "off"
 log:value("off", translate("Off"))

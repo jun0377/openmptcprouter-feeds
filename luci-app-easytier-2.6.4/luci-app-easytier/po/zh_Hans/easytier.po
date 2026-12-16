@@ -611,18 +611,18 @@ msgstr "重启"
 
 #: applications/luci-app-easytier/luasrc/model/cbi/easytier.lua:370
 msgid ""
-"Runtime log is located at /tmp/easytier.log. View it in the log section "
+"Runtime log is located at /var/log/easytier.log. View it in the log section "
 "above.<br>Levels: Error < Warning < Info < Debug < Trace"
 msgstr ""
-"运行日志在/tmp/easytier.log,可在上方日志查看<br>"
+"运行日志在/var/log/easytier.log,可在上方日志查看<br>"
 "详细程度：错误<警告<信息<调试<跟踪"
 
 #: applications/luci-app-easytier/luasrc/model/cbi/easytier.lua:753
 msgid ""
-"Runtime log located at /tmp/easytierweb.log, viewable in the log section "
+"Runtime log located at /var/log/easytier.log, viewable in the log section "
 "above.<br>Levels: Error < Warning < Info < Debug < Trace"
 msgstr ""
-"运行日志在/tmp/easytierweb.log,可在上方日志查看<br>"
+"运行日志在/var/log/easytier.log,可在上方日志查看<br>"
 "详细程度：错误<警告<信息<调试<跟踪"
 
 #: applications/luci-app-easytier/luasrc/model/cbi/easytier.lua:304

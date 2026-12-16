@@ -1,9 +1,41 @@
-
 config easytier
-	option enabled '0'
-	option easytierbin '/usr/bin/easytier-core'
+	# 是否启用 EasyTier 核心程序（1 启用，0 关闭）
+	option enabled '1'
+	# 是否自动创建并配置 EasyTier 网络接口（1 开启，0 关闭）
 	option auto_config_interface '1'
+	# 是否自动配置防火墙放行规则及区域转发（1 开启，0 关闭）
 	option auto_config_firewall '1'
-	option interface_netmask '255.0.0.0'
-	option web_enabled '0'
+	# 访问控制：允许 EasyTier 虚拟网络访问 LAN，以及允许 LAN 访问 EasyTier 虚拟网络
+	option et_forward 'etfwlan lanfwet'
+	# EasyTier 虚拟网络接口的子网掩码（与组网网段 10.144.0.0/24 对应）
+	option interface_netmask '255.255.255.0'
+	# 虚拟网络名称（需与中心节点 --network-name 一致）
+	option network_name 'change-me'
+	# 虚拟网络密钥（需与中心节点 --network-secret 一致）
+	option network_secret 'change-me'
+	# 本机在虚拟网络中的 IPv4 地址（与中心节点 10.144.0.1/24 同网段且不冲突）
+	option ipaddr '10.144.0.2/24'
+	# 是否启用 DHCP 自动分配虚拟 IP（0 关闭，使用上面的静态 ipaddr）
+	option ip_dhcp '0'
+	# 虚拟 TUN 网卡名称
+	option tunname 'easytier-tun'
+	# 子网代理列表（-n 参数，将本机局域网网段发布到虚拟网络，可配置多个）
+	list proxy_network '192.168.100.0/24'
+	# 要连接的中心节点地址列表（-p 参数，可配置多条）
+	list peeradd 'tcp://192.168.16.45:11010'
+	# 默认连接协议（'-' 表示使用 EasyTier 默认值，避免脚本拼接空参数）
+	option default_protocol '-'
+	# 是否监听本地端口（OFF 表示仅作为客户端主动连接中心节点）
+	option listenermode 'OFF'
+	# RPC 管理端口（供 easytier-cli 查询节点/路由状态使用）
+	option rpc_portal '15888'
+	# 是否启用通断检测（1 启用，0 关闭）
+	option check '1'
+	# 通断检测目标 IP 列表（EasyTier 组网内的对端 IP，可配置多个）
+	list checkip '10.144.0.1'
+	# 通断检测间隔时间（单位：秒）
+	option checktime '30'
+	# 是否启用 EasyTier Web 管理服务（1 启用，0 关闭）
+	option web_enabled '1'
+	# EasyTier Web 管理程序可执行文件路径
 	option webbin '/usr/bin/easytier-web'

@@ -455,7 +455,7 @@ function updateLogSize() {
 		if (xhr.readyState === 4 && xhr.status === 200) {
 			var data = JSON.parse(xhr.responseText);
 			var sizeMB = (data.size / 1024 / 1024).toFixed(2);
-			var logPath = currentLog === 'core' ? '/tmp/easytier.log' : '/tmp/easytierweb.log';
+			var logPath = currentLog === 'core' ? '/var/log/easytier.log' : '/var/log/easytier.log';
 			var sizeClass = '';
 			
 			if (sizeMB < 1) sizeClass = 'log-size-1';
