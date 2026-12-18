@@ -42,6 +42,8 @@ CMD_DB_KEEP=100
 CMD_PARAM_MAX=512
 # 数据库初始化结果: 空=未尝试, 1=可用, -1=不可用
 CMD_DB_READY=""
+# 重复指令控制历史 stage 的递增序号, 保证同 cmd_id 的重复记录唯一
+DUP_SEQ=0
 
 # 写日志到 /var/log/mqtt.log, 超过 1MB 时轮转一次并从头覆写
 log() {
@@ -94,9 +96,9 @@ sql_escape() {
 	printf '%s' "$1" | sed "s/'/''/g"
 }
 
-# 密钥类参数脱敏: key/psk/secret/token 替换为 ***; passwd 属于普通配置, 原样记录
+# 密钥类参数脱敏: key/psk/secret/token/password 替换为 ***; passwd 属于普通配置, 原样记录
 redact_params() {
-	printf '%s' "$1" | sed -E 's/("(key|psk|secret|token)"[[:space:]]*:[[:space:]]*")[^"]*"/\1***"/g'
+	printf '%s' "$1" | sed -E 's/("([A-Za-z0-9_]*(key|psk|secret|token)|password)"[[:space:]]*:[[:space:]]*")[^"]*"/\1***"/g'
 }
 
 # 初始化命令历史数据库, 只在首次写入时执行; 失败则本进程内不再尝试
@@ -218,8 +220,8 @@ load_config() {
 	config_load "$TAG"
 	# MQTT broker 地址, 留空时回落到 server_ip
 	config_get HOST mqtt host
-	# MQTT broker 端口, 默认 8883
-	config_get PORT mqtt port 8883
+	# MQTT broker 端口, 默认 65521
+	config_get PORT mqtt port 65521
 	# 设备序列号, 同时作为 MQTT 用户名; 空则读 openmptcprouter.settings.serial
 	config_get SN mqtt sn
 	# MQTT 用户名, 留空时使用 SN
@@ -258,7 +260,7 @@ load_config() {
 	# broker 地址留空时默认使用服务器 IP
 	[ -n "$HOST" ] || HOST="$SERVER_IP"
 
-	PORT=$(normalize_uint "$PORT" 8883 1 65535)
+	PORT=$(normalize_uint "$PORT" 65521 1 65535)
 	INTERVAL=$(normalize_uint "$INTERVAL" 30 5 80)
 	KEEPALIVE=$(normalize_uint "$KEEPALIVE" 60 10 120)
 	METRICS_SPOOL_KB=$(normalize_uint "$METRICS_SPOOL_KB" 64 16 4096)
@@ -741,11 +743,12 @@ publish() {
 	return $rc
 }
 
-# 把指令执行结果回传到 ack 主题, error 为可选的错误码
+# 把指令执行结果回传到 ack 主题, error 为可选错误码, version 为可选配置版本号(纯数字)
 ack() {
-	local cmd_id=$1 result=$2 error=$3 body
+	local cmd_id=$1 result=$2 error=$3 version=$4 body
 
 	body="{\"cmd_id\":\"$(json_escape "$cmd_id")\",\"result\":\"$(json_escape "$result")\""
+	[ -n "$version" ] && body="$body,\"version\":$version"
 	[ -n "$error" ] && body="$body,\"error\":\"$(json_escape "$error")\""
 	body="$body}"
 	publish ack "$TOPIC_PREFIX/$SN/ack" "$body"
@@ -761,8 +764,11 @@ action_meta() {
 #   # async: yes     异步执行, 立即 ack accepted
 #   # settings: yes  执行成功后刷新 retained settings
 handle_command() {
-	local msg=$1 cmd_id action ts now age params path timeout_s out rc result err
+	local msg=$1 cmd_id action ts now age params path timeout_s out rc result err ver
 	local recv_ms finish_ms elapsed
+
+	# 收到的每条指令都先脱敏后写入日志, 重复/过期/非法指令也不例外
+	log "received: $(redact_params "$msg")"
 
 	cmd_id=$(printf '%s' "$msg" | jsonfilter -e '@.cmd_id' 2>/dev/null)
 	action=$(printf '%s' "$msg" | jsonfilter -e '@.action' 2>/dev/null)
@@ -785,21 +791,21 @@ handle_command() {
 			;;
 	esac
 
-	# QoS1 可能重投, 同一条指令只执行一次
+	params=$(printf '%s' "$msg" | jsonfilter -e '@.params' 2>/dev/null)
+	case "$params" in
+		''|null) params='{}' ;;
+	esac
+
+	# QoS1 可能重投, 同一条指令只执行一次; 重复指令仍写入日志和控制历史
 	if grep -qxF "$cmd_id" "$CMD_DEDUP_FILE" 2>/dev/null; then
 		log "duplicate command $cmd_id ignored"
+		DUP_SEQ=$((DUP_SEQ + 1))
+		record_command "$cmd_id" "received_dup_$(date +%s)_$$_${DUP_SEQ}" "$action" "$params" "duplicate" "" ""
 		return 0
 	fi
 	printf '%s\n' "$cmd_id" >> "$CMD_DEDUP_FILE"
 	tail -n 64 "$CMD_DEDUP_FILE" > "${CMD_DEDUP_FILE}.tmp" 2>/dev/null && \
 		mv -f "${CMD_DEDUP_FILE}.tmp" "$CMD_DEDUP_FILE"
-
-	log "received: $msg"
-
-	params=$(printf '%s' "$msg" | jsonfilter -e '@.params' 2>/dev/null)
-	case "$params" in
-		''|null) params='{}' ;;
-	esac
 
 	# 收到指令立即记一条, 执行结束再记一条(只带结果与耗时)
 	recv_ms=$(awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null)
@@ -808,9 +814,9 @@ handle_command() {
 	esac
 	record_command "$cmd_id" received "$action" "$params" "" "" ""
 
-	# action 名只允许小写字母/数字/下划线/点/连字符, 顺带避免路径穿越
+	# action 名只允许字母/数字/下划线/点/连字符, 顺带避免路径穿越
 	case "$action" in
-		''|*[!a-z0-9_.-]*)
+		''|*[!A-Za-z0-9_.-]*)
 			log "invalid action: $action"
 			record_command "$cmd_id" finished "$action" "" unsupported invalid_action ""
 			ack "$cmd_id" unsupported invalid_action
@@ -853,6 +859,7 @@ handle_command() {
 
 	result=""
 	err=""
+	ver=""
 	# 124 为 coreutils 风格超时退出码, 143 为 BusyBox 超时后收到 SIGTERM 的退出码
 	if [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ]; then
 		result=timeout
@@ -860,7 +867,12 @@ handle_command() {
 	elif [ -n "$out" ]; then
 		result=$(printf '%s' "$out" | jsonfilter -e '@.result' 2>/dev/null)
 		err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
+		ver=$(printf '%s' "$out" | jsonfilter -e '@.version' 2>/dev/null)
 	fi
+	# version 仅允许非负整数, 非法值忽略
+	case "$ver" in
+		''|*[!0-9]*) ver="" ;;
+	esac
 	case "$result" in
 		ok|failed|unsupported|accepted) ;;
 		'')
@@ -885,8 +897,8 @@ handle_command() {
 	elapsed=$((finish_ms - recv_ms))
 	[ "$elapsed" -ge 0 ] || elapsed=0
 	record_command "$cmd_id" finished "$action" "" "$result" "$err" "$elapsed"
-	ack "$cmd_id" "$result" "$err"
-	log "action $action result=$result${err:+ ($err)}"
+	ack "$cmd_id" "$result" "$err" "$ver"
+	log "action $action result=$result${ver:+ version=$ver}${err:+ ($err)}"
 
 	# 配置类动作成功后立即刷新 retained settings(内容未变会自动跳过):
 	# 动作脚本只需在头部声明 "# settings: yes", 不必自己调用客户端

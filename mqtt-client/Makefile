@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mqtt-client
 PKG_VERSION:=1.0
-PKG_RELEASE:=13
+PKG_RELEASE:=19
 
 PKG_LICENSE:=GPL-2.0
 
@@ -72,6 +72,7 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_sim $(1)/usr/lib/mqtt-client/actions.d/set_sim
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_wifi $(1)/usr/lib/mqtt-client/actions.d/set_wifi
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_dhcp $(1)/usr/lib/mqtt-client/actions.d/set_dhcp
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/relayNet_set $(1)/usr/lib/mqtt-client/actions.d/relayNet_set
 	# 示例模板以 0644 安装, 默认不执行; 去掉 .example 并 chmod +x 后生效
 	$(INSTALL_DATA) ./files/usr/lib/mqtt-client/collectors.d/*.example $(1)/usr/lib/mqtt-client/collectors.d/
 	$(INSTALL_DIR) $(1)/etc/mosquitto/certs

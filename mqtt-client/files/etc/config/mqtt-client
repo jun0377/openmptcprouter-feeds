@@ -12,7 +12,7 @@ config mqtt 'mqtt'
 	# VPS MQTT broker 地址; 留空时使用 server_ip, 且必须是服务端证书 SAN 中的域名或公网 IP
 	option host ''
 	# 设备入口端口, 服务器只对公网开放 TLS listener
-	option port '8883'
+	option port '65521'
 	# 设备序列号(即 MQTT 用户名), 留空时自动读取 openmptcprouter.settings.serial
 	option sn ''
 	# 设备账号, 留空时使用 SN; 密码由服务器自动下发, 也可在此手工填写
