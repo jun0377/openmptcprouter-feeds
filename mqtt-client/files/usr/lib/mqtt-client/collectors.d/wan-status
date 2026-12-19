@@ -1,0 +1,118 @@
+#!/bin/sh
+#
+# 采集器: WAN 链路运行状态(channel: links, kind: wan)
+#
+# 数据来源: ubus network.interface.<name>、UCI network、当前路由表。
+# 输出: 每行一个 WAN 对象(含 name), 由 mqtt-client 发布到 mrs/<SN>/status/wan/<name>。
+
+# channel: links
+# kind: wan
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# 输出一条 WAN 记录(依赖循环内全局变量)
+emit_wan() {
+	printf '{"name":"%s","ifname":"%s","proto":"%s","ip":"%s","mask":"%s","gateway":"%s","state":"%s","state_code":"%s","reason":"%s","usable":%s}\n' \
+		"$(escape "$name")" "$(escape "$l3")" "$(escape "$proto")" \
+		"$(escape "$ip")" "$(escape "$mask")" "$(escape "$gateway")" \
+		"$(escape "$state_label")" "$(escape "$state_code")" \
+		"$(escape "$reason")" "$usable_json"
+}
+
+sections=$(uci -q show network 2>/dev/null | sed -n 's/^network\.\(wan[0-9][0-9]*\)=interface$/\1/p' | sort -u)
+
+for name in $sections; do
+	proto=$(uci -q get "network.${name}.proto")
+	uci_ifname=$(uci -q get "network.${name}.device")
+	[ -n "$uci_ifname" ] || uci_ifname=$(uci -q get "network.${name}.ifname")
+	auto=$(uci -q get "network.${name}.auto")
+	disabled=$(uci -q get "network.${name}.disabled")
+	ip4table=$(uci -q get "network.${name}.ip4table")
+	gateway=$(uci -q get "network.${name}.gateway")
+
+	status=$(ubus call "network.interface.${name}" status 2>/dev/null)
+	up=""
+	l3=""
+	ip=""
+	mask=""
+	if [ -n "$status" ]; then
+		up=$(printf '%s' "$status" | jsonfilter -e '@.up' 2>/dev/null)
+		l3=$(printf '%s' "$status" | jsonfilter -e '@.l3_device' 2>/dev/null)
+		ip=$(printf '%s' "$status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+		mask=$(printf '%s' "$status" | jsonfilter -e '@["ipv4-address"][0].mask' 2>/dev/null)
+		status_proto=$(printf '%s' "$status" | jsonfilter -e '@.proto' 2>/dev/null)
+		[ -n "$status_proto" ] && proto="$status_proto"
+	fi
+	[ -n "$l3" ] || l3="$uci_ifname"
+	[ -n "$ip" ] || ip=$(uci -q get "network.${name}.ipaddr")
+	[ -n "$mask" ] || mask=$(uci -q get "network.${name}.netmask")
+	case "$ip" in
+		*/*)
+			[ -n "$mask" ] || mask="${ip#*/}"
+			ip="${ip%%/*}"
+			;;
+	esac
+
+	state_code=offline
+	state_label=未连接
+	reason=link_down
+	usable_json=false
+
+	case "$disabled" in
+		1|true|on)
+			state_code=disabled
+			state_label=已禁用
+			reason=disabled
+			;;
+	esac
+	if [ "$state_code" != "disabled" ] && [ "$auto" = "0" ]; then
+		state_code=disabled
+		state_label=已禁用
+		reason=disabled
+	fi
+
+	if [ "$state_code" != "disabled" ]; then
+		if [ "$up" != "true" ]; then
+			state_code=offline
+			state_label=未连接
+			reason=link_down
+		elif [ -z "$ip" ]; then
+			state_code=no_ip
+			state_label=未拨号
+			reason=no_ip
+		else
+			has_default=0
+			case "$ip4table" in
+				''|*[!0-9]*) ;;
+				*)
+					if ip -4 route show table "$ip4table" 2>/dev/null | grep -q '^default '; then
+						has_default=1
+					fi
+					;;
+			esac
+			if [ "$has_default" = "0" ] && [ -n "$l3" ]; then
+				if ip -4 route show table main 2>/dev/null | grep -q "default .* dev ${l3}"; then
+					has_default=1
+				fi
+			fi
+			if [ "$has_default" = "1" ]; then
+				state_code=online
+				state_label=在线
+				reason=""
+				usable_json=true
+			else
+				state_code=limited
+				state_label=无默认路由
+				reason=no_default_route
+			fi
+		fi
+	fi
+
+	if [ -z "$gateway" ] && [ -n "$l3" ]; then
+		gateway=$(ip -4 route show table main 2>/dev/null | awk -v dev="$l3" '$1 == "default" && $5 == dev { print $3; exit }')
+	fi
+
+	emit_wan
+done

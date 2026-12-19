@@ -101,8 +101,8 @@ _launch_tracker() {
 
 	[ -z "$1" ] && return									# 跳过空接口
 
-	case "$1" in											# 跳过回环接口和LAN接口(以lan开头)
-		loopback|lan*|if0*) return;;
+	case "$1" in											# 跳过回环接口、LAN接口(以lan开头)和组网管理隧道
+		loopback|lan*|if0*|EasyTier) return;;
 	esac
 	
 	# 声明局部变量

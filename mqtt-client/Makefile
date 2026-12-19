@@ -56,10 +56,12 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/mode-status $(1)/usr/lib/mqtt-client/collectors.d/mode-status
 	# 链路采集器: 每行一个实体, 发布到 mrs/<SN>/status/<kind>/<name>
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/sim-status $(1)/usr/lib/mqtt-client/collectors.d/sim-status
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/wan-status $(1)/usr/lib/mqtt-client/collectors.d/wan-status
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/lan-status $(1)/usr/lib/mqtt-client/collectors.d/lan-status
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/dhcp-status $(1)/usr/lib/mqtt-client/collectors.d/dhcp-status
 	# 配置类采集器: 输出 retained settings, 内容未变化时客户端不重复发布
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/sim-settings $(1)/usr/lib/mqtt-client/collectors.d/sim-settings
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/wan-settings $(1)/usr/lib/mqtt-client/collectors.d/wan-settings
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/wifi-settings $(1)/usr/lib/mqtt-client/collectors.d/wifi-settings
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/mode-settings $(1)/usr/lib/mqtt-client/collectors.d/mode-settings
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/collectors.d/dhcp-settings $(1)/usr/lib/mqtt-client/collectors.d/dhcp-settings
@@ -70,6 +72,7 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_name $(1)/usr/lib/mqtt-client/actions.d/set_name
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_mode $(1)/usr/lib/mqtt-client/actions.d/set_mode
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_sim $(1)/usr/lib/mqtt-client/actions.d/set_sim
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_wan $(1)/usr/lib/mqtt-client/actions.d/set_wan
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_wifi $(1)/usr/lib/mqtt-client/actions.d/set_wifi
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/set_dhcp $(1)/usr/lib/mqtt-client/actions.d/set_dhcp
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/relayNet_set $(1)/usr/lib/mqtt-client/actions.d/relayNet_set

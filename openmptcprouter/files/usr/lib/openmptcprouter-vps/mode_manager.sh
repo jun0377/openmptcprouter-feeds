@@ -59,10 +59,22 @@ _mode_unlock() {
 # firewall zone_wan: 统一快照 / 恢复 / 按模式收窄
 # ---------------------------------------------------------------------------
 _zone_snapshot() {
-	[ -n "$(uci -q get openmptcprouter.settings.${ZONE_BACKUP_KEY})" ] && return 0
 	[ "$(uci -q get firewall.zone_wan)" = "zone" ] || return 0
 
-	local masq networks legacy
+	local masq networks legacy snap current_networks
+	current_networks="$(uci -q get firewall.zone_wan.network)"
+	snap="$(uci -q get openmptcprouter.settings.${ZONE_BACKUP_KEY})"
+	if [ -n "$snap" ]; then
+		case "$snap" in
+			*"|"*)
+				# 快照网络列表有效时直接沿用
+				[ -n "${snap#*|}" ] && return 0
+				;;
+		esac
+		# 旧版遗留的空快照或格式异常: 当前配置有网络列表时重新记录, 避免恢复时清空 WAN 区域
+		[ -n "$current_networks" ] || return 0
+		mode_log "refresh zone_wan snapshot: '${snap}' -> networks=${current_networks}"
+	fi
 
 	masq="$(uci -q get firewall.zone_wan.masq)"
 	[ -z "$masq" ] && masq="0"
@@ -72,7 +84,7 @@ _zone_snapshot() {
 		networks="$(uci -q get openmptcprouter.settings.${legacy})"
 		[ -n "$networks" ] && break
 	done
-	[ -z "$networks" ] && networks="$(uci -q get firewall.zone_wan.network)"
+	[ -z "$networks" ] && networks="$current_networks"
 
 	uci -q set openmptcprouter.settings.${ZONE_BACKUP_KEY}="${masq}|${networks}"
 	uci -q commit openmptcprouter
@@ -185,7 +197,7 @@ apply_balance_mode() {
 		return 1
 	fi
 
-	ifaces="$(mwan3_balance_get_ifaces)"
+	ifaces="$(mwan3_balance_effective_ifaces)"
 	[ -n "$ifaces" ] && _zone_apply "$ifaces"
 
 	/etc/init.d/mwan3 restart >/dev/null 2>&1
@@ -301,6 +313,7 @@ mode_apply() {
 
 		# 给 netifd/firewall 一点收敛时间, 再做自检, 减少中间态误报
 		sleep 3
+		[ "$mode" = "single" ] && ensure_single_runtime
 		_verify_mode "$mode"
 
 		# tracker 无论搭建是否成功都要拉起, 否则链路故障后无法自动恢复

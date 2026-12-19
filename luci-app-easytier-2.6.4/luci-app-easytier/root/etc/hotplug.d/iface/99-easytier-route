@@ -1,0 +1,380 @@
+#!/bin/sh
+# 维护 EasyTier 相关路由:
+# 1. 确保 EasyTier 隧道网段在主路由表中可达(避免默认路由经其它出口导致回包异常)
+# 2. 为 EasyTier 中继服务器地址添加直连 WAN 的 /32 host route,
+#    避免聚合模式下主表默认路由切换到聚合隧道后, 中继外层流量被带入聚合隧道
+#
+# 触发方式:
+#   - hotplug: EasyTier / omrvpn / WAN 接口 ifup/ifupdate/ifdown
+#   - 手动/其它脚本: 99-easytier-route --sync-relay-routes
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+EASYTIER_SECTION="easytier.@easytier[0]"
+RELAY_ROUTE_STATE="/var/run/easytier-relay-routes"
+
+log() {
+	logger -t "easytier-route" "$*" 2>/dev/null || true
+}
+
+# 确保主路由表存在 EasyTier 隧道网段路由
+ensure_tunnel_route() {
+	local dev ipaddr netmask calc network prefix
+
+	dev="$(uci -q get network.EasyTier.device 2>/dev/null)"
+	[ -n "$dev" ] || dev="easytier-tun"
+	ipaddr="$(uci -q get network.EasyTier.ipaddr 2>/dev/null)"
+	netmask="$(uci -q get network.EasyTier.netmask 2>/dev/null)"
+	[ -n "$ipaddr" ] && [ -n "$netmask" ] || return 0
+
+	case "$ipaddr" in
+		*/*) ;;
+		*) ipaddr="${ipaddr}/${netmask}" ;;
+	esac
+
+	calc="$(ipcalc.sh "$ipaddr" 2>/dev/null)"
+	network="$(printf '%s\n' "$calc" | sed -n 's/^NETWORK=//p')"
+	prefix="$(printf '%s\n' "$calc" | sed -n 's/^PREFIX=//p')"
+	[ -n "$network" ] && [ -n "$prefix" ] || return 0
+
+	ip route replace "${network}/${prefix}" dev "$dev" 2>/dev/null || true
+}
+
+# 列出 peeradd 中配置的中继主机(去重)
+list_relay_hosts() {
+	local peers peer host
+
+	peers="$(uci -q get "${EASYTIER_SECTION}.peeradd" 2>/dev/null)"
+	[ -n "$peers" ] || return 0
+
+	for peer in $peers; do
+		case "$peer" in
+			*://*) ;;
+			*) continue ;;
+		esac
+		host="${peer#*://}"
+		case "$host" in
+			\[*\]:*)
+				host="${host#\[}"
+				host="${host%%\]*}"
+				;;
+			*:*)
+				host="${host%:*}"
+				;;
+			*)
+				continue
+				;;
+		esac
+		[ -n "$host" ] && printf '%s\n' "$host"
+	done | awk '!seen[$0]++'
+}
+
+# 解析中继主机为 IPv4 地址(支持直接 IP 与域名)
+resolve_relay_ipv4() {
+	local host="$1" ip
+
+	case "$host" in
+		*[!0-9.]*)
+			ip="$(resolveip -4 -t 2 "$host" 2>/dev/null | head -n 1)"
+			;;
+		*)
+			ip="$host"
+			;;
+	esac
+
+	printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+	printf '%s\n' "$ip"
+}
+
+# 判断 IPv4 是否属于指定 CIDR(支持单地址路由)
+ip_in_cidr() {
+	local ip="$1" cidr="$2" prefix net calc
+
+	case "$cidr" in
+		*/*) ;;
+		*) cidr="${cidr}/32" ;;
+	esac
+	prefix="${cidr#*/}"
+	case "$prefix" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$prefix" -le 32 ] || return 1
+
+	net="$(ipcalc.sh "$cidr" 2>/dev/null | sed -n 's/^NETWORK=//p')"
+	[ -n "$net" ] || return 1
+	calc="$(ipcalc.sh "$ip/$prefix" 2>/dev/null | sed -n 's/^NETWORK=//p')"
+	[ -n "$calc" ] && [ "$calc" = "$net" ]
+}
+
+# 从 UCI 网络接口和策略路由表中收集直连 WAN 的路由候选
+# 输出格式: "优先级|metric|类型|via|dev|table"
+# 优先级: 1=目的地址在该 WAN 直连网段, 2=该 WAN 默认路由
+collect_wan_candidates() {
+	local ip="$1" iface table up metric def route dest via dev prio
+	local token next_is
+
+	for iface in $(uci -q show network 2>/dev/null | sed -n 's/^network\.\([^.=]*\)=interface$/\1/p'); do
+		case "$iface" in
+			loopback|lan|omrvpn|omr6in4|EasyTier) continue ;;
+		esac
+
+		table="$(uci -q get "network.${iface}.ip4table" 2>/dev/null)"
+		case "$table" in
+			''|*[!0-9]*) continue ;;
+			8|9|108|1201|1500|9999) continue ;;
+		esac
+
+		up="$(ifstatus "$iface" 2>/dev/null | jsonfilter -q -e '@["up"]')"
+		[ "$up" = "true" ] || continue
+
+		dev="$(ifstatus "$iface" 2>/dev/null | jsonfilter -q -e '@["l3_device"]')"
+		[ -n "$dev" ] || dev="$(uci -q get "network.${iface}.device" 2>/dev/null)"
+		[ -n "$dev" ] || continue
+
+		metric="$(uci -q get "openmptcprouter.${iface}.metric" 2>/dev/null)"
+		case "$metric" in
+			''|*[!0-9]*) metric="$(uci -q get "network.${iface}.metric" 2>/dev/null)" ;;
+		esac
+		case "$metric" in
+			''|*[!0-9]*) metric=9999 ;;
+		esac
+
+		# 1) 目的地址属于该 WAN 直连网段
+		ip -4 route show table "$table" 2>/dev/null | while IFS= read -r route; do
+			dest="${route%% *}"
+			case "$route" in
+				*" via "*) continue ;;
+			esac
+			if ip_in_cidr "$ip" "$dest"; then
+				printf '1|%s|onlink||%s|%s\n' "$metric" "$dev" "$table"
+				break
+			fi
+		done
+
+		# 2) 经该 WAN 的默认路由出去
+		def="$(ip -4 route show table "$table" 2>/dev/null | grep '^default ' | head -n 1)"
+		[ -n "$def" ] || continue
+		via=""
+		dev=""
+		next_is=""
+		for token in $def; do
+			case "$token" in
+				via) next_is="via"; continue ;;
+				dev) next_is="dev"; continue ;;
+			esac
+			case "$next_is" in
+				via) via="$token" ;;
+				dev) dev="$token" ;;
+			esac
+			next_is=""
+		done
+		[ -n "$dev" ] || dev="$(uci -q get "network.${iface}.device" 2>/dev/null)"
+		[ -n "$dev" ] || continue
+		[ -n "$via" ] || via="$(uci -q get "network.${iface}.gateway" 2>/dev/null)"
+		if [ -n "$via" ]; then
+			printf '2|%s|gw|%s|%s|%s\n' "$metric" "$via" "$dev" "$table"
+		else
+			printf '2|%s|dev||%s|%s\n' "$metric" "$dev" "$table"
+		fi
+	done
+}
+
+# 兜底: 从主路由表默认路由中挑选非隧道出口
+collect_main_wan_defaults() {
+	local def via dev metric tok next_is tunnel_devs key val
+
+	tunnel_devs=" easytier-tun stun mqvpn0 tun0 "
+	for key in "network.omrvpn.device" "selfvpn.selfvpn.interface" "mqvpn.interface.tun_name" "openvpn.omr.dev"; do
+		val="$(uci -q get "$key" 2>/dev/null)"
+		[ -n "$val" ] && tunnel_devs="${tunnel_devs}${val} "
+	done
+
+	ip -4 route show default 2>/dev/null | while IFS= read -r def; do
+		[ -n "$def" ] || continue
+		via=""
+		dev=""
+		metric=9999
+		next_is=""
+		for tok in $def; do
+			case "$tok" in
+				via) next_is="via"; continue ;;
+				dev) next_is="dev"; continue ;;
+				metric) next_is="metric"; continue ;;
+			esac
+			case "$next_is" in
+				via) via="$tok" ;;
+				dev) dev="$tok" ;;
+				metric) metric="$tok" ;;
+			esac
+			next_is=""
+		done
+		[ -n "$dev" ] || continue
+		case "$tunnel_devs" in
+			*" $dev "*) continue ;;
+		esac
+		case "$dev" in
+			br-*|lo) continue ;;
+		esac
+		if [ -n "$via" ]; then
+			printf '3|%s|gw|%s|%s|\n' "$metric" "$via" "$dev"
+		else
+			printf '3|%s|dev||%s|\n' "$metric" "$dev"
+		fi
+	done
+}
+
+# 选择前往指定 IPv4 的直连 WAN 路由
+select_wan_route() {
+	local ip="$1" candidates best
+
+	candidates="$(collect_wan_candidates "$ip")"
+	if [ -z "$candidates" ]; then
+		candidates="$(collect_main_wan_defaults)"
+	fi
+	[ -n "$candidates" ] || return 1
+
+	best="$(printf '%s\n' "$candidates" | awk -F'|' '
+		NF < 5 { next }
+		{
+			p = $1 + 0
+			m = $2 + 0
+			if (!found || p < bp || (p == bp && m < bm)) {
+				found = 1
+				bp = p
+				bm = m
+				line = $0
+			}
+		}
+		END { if (found) print line }
+	')"
+	[ -n "$best" ] || return 1
+	printf '%s\n' "$best"
+}
+
+# 同步所有 EasyTier 中继地址的直连 WAN host route
+sync_relay_routes() {
+	local enabled hosts host ip resolved seen new_ips active_ips old_ip selected
+	local mode via dev table prio metric tmp
+
+	# 模式切换、重载等操作可能清掉主表组网路由, 这里一并兜底恢复
+	ensure_tunnel_route
+
+	enabled="$(uci -q get "${EASYTIER_SECTION}.enabled" 2>/dev/null)"
+	if [ "$enabled" = "0" ]; then
+		hosts=""
+	else
+		hosts="$(list_relay_hosts)"
+	fi
+
+	seen=" "
+	new_ips=" "
+	for host in $hosts; do
+		ip="$(resolve_relay_ipv4 "$host" 2>/dev/null)" || continue
+		case "$seen" in
+			*" $ip "*) continue ;;
+		esac
+		seen="${seen}${ip} "
+		new_ips="${new_ips}${ip} "
+	done
+
+	# 清理 peeradd 中已不存在的中继 host route
+	if [ -f "$RELAY_ROUTE_STATE" ]; then
+		while IFS= read -r old_ip; do
+			[ -n "$old_ip" ] || continue
+			case "$new_ips" in
+				*" $old_ip "*) ;;
+				*)
+					if ip route del "$old_ip/32" 2>/dev/null; then
+						log "removed stale relay host route $old_ip/32"
+					fi
+					;;
+			esac
+		done < "$RELAY_ROUTE_STATE"
+	fi
+
+	active_ips=" "
+	for ip in $new_ips; do
+		selected="$(select_wan_route "$ip")" || {
+			if ip route del "$ip/32" 2>/dev/null; then
+				log "removed relay host route $ip/32 (no available WAN)"
+			fi
+			log "no available WAN route for relay $ip"
+			continue
+		}
+		prio="$(printf '%s' "$selected" | cut -d'|' -f1)"
+		metric="$(printf '%s' "$selected" | cut -d'|' -f2)"
+		mode="$(printf '%s' "$selected" | cut -d'|' -f3)"
+		via="$(printf '%s' "$selected" | cut -d'|' -f4)"
+		dev="$(printf '%s' "$selected" | cut -d'|' -f5)"
+		table="$(printf '%s' "$selected" | cut -d'|' -f6)"
+		[ -n "$dev" ] || continue
+
+		if [ "$mode" = "onlink" ]; then
+			if ip route replace "$ip/32" dev "$dev" 2>/dev/null; then
+				active_ips="${active_ips}${ip} "
+				log "relay host route $ip/32 dev $dev (on-link WAN, table $table)"
+			fi
+		elif [ -n "$via" ]; then
+			if ip route replace "$ip/32" via "$via" dev "$dev" 2>/dev/null; then
+				active_ips="${active_ips}${ip} "
+				log "relay host route $ip/32 via $via dev $dev (WAN, table $table)"
+			fi
+		else
+			if ip route replace "$ip/32" dev "$dev" 2>/dev/null; then
+				active_ips="${active_ips}${ip} "
+				log "relay host route $ip/32 dev $dev (WAN, table $table)"
+			fi
+		fi
+	done
+
+	# 记录当前已处理的地址, 供后续配置变更时清理旧 host route
+	mkdir -p "${RELAY_ROUTE_STATE%/*}" 2>/dev/null
+	tmp="${RELAY_ROUTE_STATE}.tmp.$$"
+	if : > "$tmp" 2>/dev/null; then
+		for ip in $active_ips; do
+			printf '%s\n' "$ip" >> "$tmp"
+		done
+		mv -f "$tmp" "$RELAY_ROUTE_STATE" 2>/dev/null || rm -f "$tmp"
+	fi
+}
+
+if [ "$1" = "--sync-relay-routes" ]; then
+	sync_relay_routes
+	exit 0
+fi
+
+case "$ACTION" in
+	ifup|ifupdate|ifadd|ifdown) ;;
+	*) exit 0 ;;
+esac
+
+if [ "$INTERFACE" = "EasyTier" ]; then
+	case "$ACTION" in
+		ifup|ifupdate|ifadd)
+			ensure_tunnel_route
+			sync_relay_routes
+			;;
+	esac
+	exit 0
+fi
+
+# 聚合隧道上线会切换主表默认路由, 此时重新确认中继 host route 优先于默认路由
+if [ "$INTERFACE" = "omrvpn" ]; then
+	case "$ACTION" in
+		ifup|ifupdate|ifadd)
+			sync_relay_routes
+			;;
+	esac
+	exit 0
+fi
+
+# WAN 接口状态变化时重新选择直连 WAN 并刷新中继 host route
+if [ -n "$INTERFACE" ]; then
+	table="$(uci -q get "network.${INTERFACE}.ip4table" 2>/dev/null)"
+	case "$table" in
+		''|*[!0-9]*) exit 0 ;;
+		8|9|108|1201|1500|9999) exit 0 ;;
+	esac
+	sync_relay_routes
+fi
+exit 0

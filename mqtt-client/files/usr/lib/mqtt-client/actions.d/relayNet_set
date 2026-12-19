@@ -162,6 +162,35 @@ wait_stopped() {
 	return 0
 }
 
+# 确保主路由表存在组网隧道网段路由, 避免默认路由经其它出口导致回包无法进入 easytier-tun
+ensure_tunnel_route() {
+	local dev ipaddr netmask calc network prefix
+
+	dev="$(uci -q get network.EasyTier.device 2>/dev/null)"
+	[ -n "$dev" ] || dev="${tunname_val:-easytier-tun}"
+	ipaddr="$(uci -q get network.EasyTier.ipaddr 2>/dev/null)"
+	netmask="$(uci -q get network.EasyTier.netmask 2>/dev/null)"
+	[ -n "$ipaddr" ] && [ -n "$netmask" ] || return 0
+
+	case "$ipaddr" in
+		*/*) ;;
+		*) ipaddr="${ipaddr}/${netmask}" ;;
+	esac
+	calc="$(ipcalc.sh "$ipaddr" 2>/dev/null)"
+	network="$(printf '%s\n' "$calc" | sed -n 's/^NETWORK=//p')"
+	prefix="$(printf '%s\n' "$calc" | sed -n 's/^PREFIX=//p')"
+	[ -n "$network" ] && [ -n "$prefix" ] || return 0
+
+	ip route replace "${network}/${prefix}" dev "$dev" 2>/dev/null || true
+}
+
+# 同步 EasyTier 中继地址直连 WAN 的 host route(由 OUI/hotplug 脚本维护)
+ensure_relay_routes() {
+	local script="/etc/hotplug.d/iface/99-easytier-route"
+	[ -x "$script" ] || return 0
+	"$script" --sync-relay-routes >/dev/null 2>&1 || true
+}
+
 # 规范化字符串拼接, 用于生成本地配置指纹(不写入/不打印密钥)
 canon_line() {
 	printf 'scheme=1|enabled=%s|network_name=%s|network_secret=%s|hostname=%s|instance_name=%s|ipv4=%s|netmask=%s|peers=%s|proxy=%s|default_protocol=%s|tunname=%s|et_forward=%s|check=%s|checkip=%s|listenermode=%s|rpc_portal=%s|ip_dhcp=%s|auto_config_interface=%s|auto_config_firewall=%s|web_enabled=%s' \
@@ -557,6 +586,7 @@ fi
 # 仅同步本地已应用版本号, 不重启 EasyTier
 if [ "$desired_fp" = "$state_fp" ] && [ "$desired_fp" = "$current_fp" ] \
 	&& state_runtime_ok; then
+	ensure_relay_routes
 	if [ "$version" -gt "$state_version" ]; then
 		write_state "$version" "$desired_fp" "" "$enabled_bool" || fail state_write_failed
 	fi
@@ -580,12 +610,15 @@ if [ "$enabled_bool" = "true" ]; then
 		update_state_error easytier_start_failed
 		fail easytier_start_failed
 	fi
+	ensure_tunnel_route
+	ensure_relay_routes
 else
 	"$INIT_SCRIPT" stop >/dev/null 2>&1
 	if ! wait_stopped; then
 		update_state_error easytier_stop_failed
 		fail easytier_stop_failed
 	fi
+	ensure_relay_routes
 fi
 
 write_state "$version" "$desired_fp" "" "$enabled_bool" || fail state_write_failed

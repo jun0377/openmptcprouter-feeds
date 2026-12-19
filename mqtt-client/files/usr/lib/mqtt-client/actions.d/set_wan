@@ -1,0 +1,135 @@
+#!/bin/sh
+#
+# 动作: 修改 WAN 链路配置(set_wan)
+#
+# version: 1
+# params: name=wanN, enabled(bool), proto(static|dhcp),
+#         ip, netmask, gateway(proto=static 时有效, gateway 可为空)
+# settings: yes
+# timeout: 20
+#
+# 只写 /etc/config/network, 网络重载放后台避免阻塞 ack。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+fail() {
+	printf '{"result":"failed","error":"%s"}\n' "$1"
+	exit 1
+}
+
+valid_ipv4() {
+	printf '%s' "$1" | awk -F. '
+	NF != 4 { exit 1 }
+	{
+		for (i = 1; i <= 4; i++) {
+			if ($i !~ /^[0-9]+$/ || $i + 0 > 255) exit 1
+		}
+	}
+	{ exit 0 }
+	'
+}
+
+valid_mask() {
+	printf '%s' "$1" | awk -F. '
+	NF != 4 { exit 1 }
+	{
+		for (i = 1; i <= 4; i++) {
+			if ($i !~ /^[0-9]+$/ || $i + 0 > 255) exit 1
+			a[i] = $i + 0
+		}
+	}
+	{
+		partial = 0
+		zero = 0
+		for (i = 1; i <= 4; i++) {
+			v = a[i]
+			if (v == 255) {
+				if (partial || zero) exit 1
+				continue
+			}
+			if (v == 0) {
+				zero = 1
+				continue
+			}
+			if (v != 128 && v != 192 && v != 224 && v != 240 && v != 248 && v != 252 && v != 254)
+				exit 1
+			if (partial || zero) exit 1
+			partial = 1
+		}
+		if (a[1] + 0 == 0) exit 1
+	}
+	{ exit 0 }
+	'
+}
+
+params=$(cat)
+[ -n "$params" ] || fail missing_params
+
+name=$(printf '%s' "$params" | jsonfilter -e '@.name' 2>/dev/null)
+case "$name" in
+	wan[0-9]*) ;;
+	*) fail invalid_name ;;
+esac
+[ "$(uci -q get "network.${name}")" = "interface" ] || fail unknown_wan
+
+enabled=$(printf '%s' "$params" | jsonfilter -e '@.enabled' 2>/dev/null)
+proto=$(printf '%s' "$params" | jsonfilter -e '@.proto' 2>/dev/null)
+ip=$(printf '%s' "$params" | jsonfilter -e '@.ip' 2>/dev/null)
+netmask=$(printf '%s' "$params" | jsonfilter -e '@.netmask' 2>/dev/null)
+gateway=$(printf '%s' "$params" | jsonfilter -e '@.gateway' 2>/dev/null)
+
+case "$enabled" in
+	''|true|false|1|0) ;;
+	*) fail invalid_enabled ;;
+esac
+case "$proto" in
+	''|static|dhcp) ;;
+	*) fail invalid_proto ;;
+esac
+
+cur_proto=$(uci -q get "network.${name}.proto")
+new_proto="${proto:-$cur_proto}"
+[ -n "$new_proto" ] || new_proto=static
+
+if [ -n "$proto" ]; then
+	uci -q set "network.${name}.proto=${new_proto}" || fail uci_set_failed
+fi
+
+case "$enabled" in
+	true|1)
+		uci -q set "network.${name}.auto=1" || fail uci_set_failed
+		uci -q delete "network.${name}.disabled" >/dev/null 2>&1
+		;;
+	false|0)
+		uci -q set "network.${name}.auto=0" || fail uci_set_failed
+		uci -q set "network.${name}.disabled=1" || fail uci_set_failed
+		;;
+esac
+
+if [ "$new_proto" = "static" ]; then
+	[ -n "$ip" ] || fail missing_ip
+	valid_ipv4 "$ip" || fail invalid_ip
+	[ -n "$netmask" ] || fail missing_netmask
+	valid_ipv4 "$netmask" || fail invalid_netmask
+	valid_mask "$netmask" || fail invalid_netmask
+	if [ -n "$gateway" ]; then
+		valid_ipv4 "$gateway" || fail invalid_gateway
+		uci -q set "network.${name}.gateway=${gateway}" || fail uci_set_failed
+	else
+		uci -q delete "network.${name}.gateway" >/dev/null 2>&1
+	fi
+	uci -q set "network.${name}.ipaddr=${ip}" || fail uci_set_failed
+	uci -q set "network.${name}.netmask=${netmask}" || fail uci_set_failed
+else
+	# DHCP 由协议自动获取地址, 清除可能残留的静态地址配置
+	uci -q delete "network.${name}.ipaddr" >/dev/null 2>&1
+	uci -q delete "network.${name}.netmask" >/dev/null 2>&1
+	uci -q delete "network.${name}.gateway" >/dev/null 2>&1
+fi
+
+uci -q commit network || fail uci_commit_failed
+
+# 网络重载放后台, 先返回 ack
+( sleep 2; /etc/init.d/network reload >/dev/null 2>&1 ) &
+
+printf '{"result":"ok"}\n'

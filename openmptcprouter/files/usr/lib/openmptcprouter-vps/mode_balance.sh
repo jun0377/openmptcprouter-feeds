@@ -4,6 +4,7 @@ MWAN3_CONFIG_FILE="/etc/config/mwan3"
 MWAN3_CONFIG_BACKUP="/etc/config/mwan3.omr_backup"
 MWAN3_BALANCE_POLICY="balanced"
 MWAN3_BALANCE_RULE_V4="default_rule_v4"
+MWAN3_BALANCE_DEFAULT_WEIGHT="10"
 
 # 统一输出负载均衡模式相关日志，便于排查配置生成与切换过程。
 mwan3_balance_log() {
@@ -106,32 +107,47 @@ mwan3_balance_add_rule() {
 	uci -q set "mwan3.${MWAN3_BALANCE_RULE_V4}.family=ipv4"
 }
 
-# 从 global.balance 收集有效链路，并为每条权重大于 0 的接口生成 interface/member。
-mwan3_balance_collect_members() {
+# 输出参与负载均衡的 接口:权重 列表：
+# 优先使用 global.balance 中显式配置的权重(0 表示排除)，未配置的 sim*/wan* 接口使用默认权重，
+# 保证当前可用链路(如 wan1)无需额外配置也能参与负载均衡。
+mwan3_balance_weight_list() {
+	local line key iface weight seen=" "
+
+	for line in $(uci -q show global.balance | grep '_weight=' | tr -d "'"); do
+		key="${line%%=*}"
+		weight="${line#*=}"
+		key="${key##*.}"
+		iface="${key%_weight}"
+		seen="${seen}${iface} "
+		case "$weight" in
+			''|*[!0-9]*) continue ;;
+		esac
+		[ "$weight" -gt 0 ] || continue
+		[ "$(uci -q get "network.${iface}")" = "interface" ] || continue
+		echo "${iface}:${weight}"
+	done
+
+	for iface in $(uci -q show network | awk -F'[.=]' '$3 == "interface" {print $2}'); do
+		case "$iface" in
+			sim[0-9]*|wan[0-9]*) ;;
+			*) continue ;;
+		esac
+		case "$seen" in
+			*" ${iface} "*) continue ;;
+		esac
+		[ "$(uci -q get "network.${iface}.disabled")" = "1" ] && continue
+		[ "$(uci -q get "network.${iface}.auto")" = "0" ] && continue
+		echo "${iface}:${MWAN3_BALANCE_DEFAULT_WEIGHT}"
+	done
+}
+
+mwan3_balance_effective_members() {
 	local option iface weight member
 	local members=""
 
-	for option in $(uci -q show global.balance | sed -n "s/^global\\.balance\\.\\([^=]*\\)_weight='\\([^']*\\)'$/\\1:\\2/p"); do
+	for option in $(mwan3_balance_weight_list); do
 		iface="${option%%:*}"
 		weight="${option##*:}"
-
-		case "$weight" in
-			''|*[!0-9]*)
-				mwan3_balance_log "skip invalid weight ${iface}=${weight}"
-				continue
-			;;
-		esac
-
-		[ "$weight" -gt 0 ] || {
-			mwan3_balance_log "skip disabled iface ${iface} weight=${weight}"
-			continue
-		}
-
-		[ "$(uci -q get "network.${iface}")" = "interface" ] || {
-			mwan3_balance_log "skip unknown network interface ${iface}"
-			continue
-		}
-
 		mwan3_balance_add_interface "$iface"
 		member="$(mwan3_balance_add_member "$iface" "$weight")"
 		members="${members} ${member}"
@@ -139,6 +155,15 @@ mwan3_balance_collect_members() {
 	done
 
 	echo "$members" | xargs
+}
+
+mwan3_balance_effective_ifaces() {
+	local option iface
+
+	for option in $(mwan3_balance_weight_list); do
+		iface="${option%%:*}"
+		echo "$iface"
+	done | xargs
 }
 
 # 生成完整的mwan3负载均衡配置并提交到 UCI
@@ -155,7 +180,7 @@ mwan3_balance_generate_config() {
 	}
 
 	# 从 global.balance 收集有效链路，并为每条权重大于 0 的接口生成 interface/member。
-	members="$(mwan3_balance_collect_members)"
+	members="$(mwan3_balance_effective_members)"
 
 	[ -n "$members" ] || {
 		mwan3_balance_log "no valid balance members found"
@@ -172,19 +197,13 @@ mwan3_balance_generate_config() {
 	return 0
 }
 
-# 收集参与负载均衡的原始接口名列表（如 sim1 wan1），供 masquerade 使用。
+# 兼容旧函数名：统一使用有效链路列表（含未单独配置权重的可用 WAN 接口）
+mwan3_balance_collect_members() {
+	mwan3_balance_effective_members
+}
+
 mwan3_balance_get_ifaces() {
-	local option iface weight
-
-	for option in $(uci -q show global.balance | sed -n "s/^global\\.balance\\.\\([^=]*\\)_weight='\\([^']*\\)'$/\\1:\\2/p"); do
-		iface="${option%%:*}"
-		weight="${option##*:}"
-
-		case "$weight" in ''|*[!0-9]*) continue ;; esac
-		[ "$weight" -gt 0 ] || continue
-		[ "$(uci -q get "network.${iface}")" = "interface" ] || continue
-		echo "$iface"
-	done | xargs
+	mwan3_balance_effective_ifaces
 }
 
 # 停止负载均衡模式，停掉 mwan3 并恢复进入该模式前的原始配置。

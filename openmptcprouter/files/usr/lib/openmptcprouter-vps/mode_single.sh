@@ -120,18 +120,99 @@ nft_snat() {
 	# 不设置 in='lan'，避免 iif br-lan 限制导致路由器本地发出的流量无法命中此规则
 	# 显式删除旧的 in 选项，因为 uci set 不会自动清除之前已设置的选项
 	uci -q delete network.omr_single_lan.in
+	# 例外规则: 发往组网隧道网段的回包始终走主路由表, 避免被单卡默认路由带到外网
+	et_subnet="$(_single_easytier_subnet)"
+	[ "$(uci -q get network.omr_single_easytier)" = "rule" ] || uci -q set network.omr_single_easytier=rule
+	uci -q set network.omr_single_easytier.family="ipv4"
+	uci -q set network.omr_single_easytier.priority="45"
+	uci -q set network.omr_single_easytier.dest="$et_subnet"
+	uci -q set network.omr_single_easytier.lookup="254"
+	# 将 LAN 回程路由写入 UCI，后续 netifd 重载/重启时可自动恢复
+	[ "$(uci -q get network.omr_single_lan_route)" = "route" ] || uci -q set network.omr_single_lan_route=route
+	uci -q set network.omr_single_lan_route.interface="lan"
+	uci -q set network.omr_single_lan_route.target="$lan_network"
+	uci -q set network.omr_single_lan_route.netmask="$lan_netmask"
+	uci -q set network.omr_single_lan_route.table="$ip4table"
 	uci -q commit network
-	/etc/init.d/network reload >/dev/null 2>&1
 
-	logger -t "OMR-VPS" "<$FUNCNAME> /etc/init.d/network reload"
-	logger -t "OMR-VPS" "<$FUNCNAME> from ${lan_subnet} lookup table ${ip4table} priority=$(uci -q get network.omr_single_lan.priority)"
+	logger -t "OMR-VPS" "<$FUNCNAME> from ${lan_subnet} lookup table ${ip4table} priority=50; to ${et_subnet} lookup 254 priority=45"
 
-	# network reload 后 netifd 会重建路由表，手动补路由必须放在 reload 之后
-	# 否则路由器回复 LAN 客户端的回包 (src=lan_ip, dst=lan_client) 会因 table 中无 LAN 路由而被丢弃
+	# 热切换立即安装运行时规则和路由，避免等异步流程导致切换后短暂不可用；
+	# UCI 中的 rule/route 定义用于后续 netifd 重载或重启时自动恢复
+	while ip -4 rule show 2>/dev/null | grep -qE '^50:'; do
+		ip -4 rule del priority 50 >/dev/null 2>&1 || break
+	done
+	ip -4 rule add priority 50 from "$lan_subnet" lookup "$ip4table" 2>/dev/null || \
+		logger -t "OMR-VPS" "<$FUNCNAME> warning: failed to add single rule ${lan_subnet} lookup ${ip4table}"
+	while ip -4 rule show 2>/dev/null | grep -qE '^45:'; do
+		ip -4 rule del priority 45 >/dev/null 2>&1 || break
+	done
+	ip -4 rule add priority 45 to "$et_subnet" lookup 254 2>/dev/null || \
+		logger -t "OMR-VPS" "<$FUNCNAME> warning: failed to add easytier bypass rule ${et_subnet}"
 	ip route replace "$lan_subnet" dev "$lan_dev" table "$ip4table" 2>/dev/null
-	logger -t "OMR-VPS" "<$FUNCNAME> ip route replace ${lan_subnet} dev ${lan_dev} table ${ip4table}"
+	logger -t "OMR-VPS" "<$FUNCNAME> ip rule priority 50 from ${lan_subnet} lookup ${ip4table}; priority 45 to ${et_subnet} lookup 254; ip route replace ${lan_subnet} dev ${lan_dev} table ${ip4table}"
 
 	# firewall.zone_wan 由 mode_manager.sh 统一收窄/恢复, 这里不再修改
+}
+
+# 计算 EasyTier 组网隧道所在网段, 用于单卡模式下的回包路由例外
+_single_easytier_subnet() {
+	local ipaddr netmask calc network prefix
+
+	ipaddr="$(uci -q get network.EasyTier.ipaddr)"
+	netmask="$(uci -q get network.EasyTier.netmask)"
+	if [ -n "$ipaddr" ]; then
+		case "$ipaddr" in
+			*/*) ;;
+			*) [ -n "$netmask" ] && ipaddr="${ipaddr}/${netmask}" ;;
+		esac
+		calc="$(ipcalc.sh "$ipaddr" 2>/dev/null)"
+		network="$(printf '%s\n' "$calc" | sed -n 's/^NETWORK=//p')"
+		prefix="$(printf '%s\n' "$calc" | sed -n 's/^PREFIX=//p')"
+		if [ -n "$network" ] && [ -n "$prefix" ]; then
+			echo "${network}/${prefix}"
+			return 0
+		fi
+	fi
+	echo "10.144.0.0/24"
+}
+
+# 切换完成后复核单卡模式运行时规则与 LAN 回程路由，缺失时兜底补齐
+ensure_single_runtime() {
+	local channel ip4table lan_ip lan_netmask lan_dev
+	local prefix lan_network lan_subnet et_subnet
+
+	channel="$(uci -q get global.single.channel)"
+	[ -n "$channel" ] || return 0
+	ip4table="$(uci -q get network.${channel}.ip4table)"
+	case "$ip4table" in
+		''|*[!0-9]*) return 0 ;;
+	esac
+	lan_ip="$(uci -q get network.lan.ipaddr)"
+	lan_netmask="$(uci -q get network.lan.netmask)"
+	lan_dev="$(uci -q get network.lan.device)"
+	[ -n "$lan_dev" ] || lan_dev="br-lan"
+	[ -n "$lan_ip" ] && [ -n "$lan_netmask" ] || return 0
+	et_subnet="$(_single_easytier_subnet)"
+
+	prefix="$(echo "$lan_netmask" | awk -F. '{c=0; for(i=1;i<=4;i++){n=$i+0; for(b=0;b<8;b++){c+=and(n,1); n=rshift(n,1)}} print c}')"
+	lan_network="$(echo "$lan_ip $lan_netmask" | awk '{split($1,ip,"."); split($2,mask,"."); printf "%d.%d.%d.%d", and(ip[1],mask[1]), and(ip[2],mask[2]), and(ip[3],mask[3]), and(ip[4],mask[4])}')"
+	lan_subnet="${lan_network}/${prefix}"
+
+	ip -4 rule show 2>/dev/null | grep -qE "^50:.*lookup ${ip4table}( |$)" || \
+		ip -4 rule add priority 50 from "$lan_subnet" lookup "$ip4table" 2>/dev/null || true
+	ip -4 rule show 2>/dev/null | grep -qE "^45:.*to ${et_subnet}( |$)" || \
+		ip -4 rule add priority 45 to "$et_subnet" lookup 254 2>/dev/null || true
+	ip -4 route show table "$ip4table" 2>/dev/null | grep -q "${lan_subnet}" || \
+		ip route replace "$lan_subnet" dev "$lan_dev" table "$ip4table" 2>/dev/null || true
+
+	if ip -4 rule show 2>/dev/null | grep -qE "^50:.*lookup ${ip4table}( |$)" \
+		&& ip -4 rule show 2>/dev/null | grep -qE "^45:.*to ${et_subnet}( |$)" \
+		&& ip -4 route show table "$ip4table" 2>/dev/null | grep -q "${lan_subnet}"; then
+		logger -t "OMR-VPS" "<$FUNCNAME> single runtime ok: ${lan_subnet} lookup ${ip4table}, to ${et_subnet} lookup 254"
+	else
+		logger -t "OMR-VPS" "<$FUNCNAME> WARN: single runtime not ready: ${lan_subnet} lookup ${ip4table}, to ${et_subnet} lookup 254"
+	fi
 }
 
 # 停止单卡模式: 删除策略规则与手工补的 LAN 回程路由
@@ -140,7 +221,7 @@ stop_mode_single() {
 	logger -t "OMR-VPS" "<$FUNCNAME>"
 
 	local channel ip4table lan_ip lan_netmask
-	local prefix lan_network lan_subnet
+	local prefix lan_network lan_subnet net_changed=0
 
 	channel="$(uci -q get global.single.channel)"
 	ip4table=""
@@ -162,15 +243,32 @@ stop_mode_single() {
 			;;
 	esac
 
-	# 清除单卡模式策略规则(仅在规则存在时提交/重载, 避免每次切换都触发 netifd reload)
+	# 删除运行时单卡模式策略规则(priority 50 与 45)
+	while ip -4 rule show 2>/dev/null | grep -qE '^50:'; do
+		ip -4 rule del priority 50 >/dev/null 2>&1 || break
+	done
+	while ip -4 rule show 2>/dev/null | grep -qE '^45:'; do
+		ip -4 rule del priority 45 >/dev/null 2>&1 || break
+	done
+	logger -t "OMR-VPS" "<$FUNCNAME> delete runtime single rules priority 50/45"
+
+	# 删除 UCI 中的单卡模式规则与回程路由定义；不触发 network reload，避免热切换时 DHCP 重新拨号
 	if [ "$(uci -q get network.omr_single_lan)" = "rule" ]; then
 		uci -q delete network.omr_single_lan
-		uci -q commit network
-		/etc/init.d/network reload >/dev/null 2>&1
+		net_changed=1
 		logger -t "OMR-VPS" "<$FUNCNAME> delete network.omr_single_lan"
-	else
-		logger -t "OMR-VPS" "<$FUNCNAME> network.omr_single_lan not found, skip reload"
 	fi
+	if [ "$(uci -q get network.omr_single_easytier)" = "rule" ]; then
+		uci -q delete network.omr_single_easytier
+		net_changed=1
+		logger -t "OMR-VPS" "<$FUNCNAME> delete network.omr_single_easytier"
+	fi
+	if [ "$(uci -q get network.omr_single_lan_route)" = "route" ]; then
+		uci -q delete network.omr_single_lan_route
+		net_changed=1
+		logger -t "OMR-VPS" "<$FUNCNAME> delete network.omr_single_lan_route"
+	fi
+	[ "$net_changed" = "1" ] && uci -q commit network
 
 	# 旧版本遗留的备份键由 mode_manager.sh 迁移, 这里清理
 	if [ -n "$(uci -q get openmptcprouter.settings.single_wan_networks_backup)" ]; then
