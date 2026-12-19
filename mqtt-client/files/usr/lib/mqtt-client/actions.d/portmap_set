@@ -1,0 +1,228 @@
+#!/bin/sh
+#
+# 动作: 下发客户端端口映射配置(portmap_set)
+#
+# version: 1
+# timeout: 30
+# params: version=整数, rules=[{protocol, tunnelPortStart, tunnelPortEnd,
+#          targetIp, targetPortStart, targetPortEnd}]
+#
+# 生成 /etc/nftables.d/portmap.nft (fw4 include), 将隧道入口端口 DNAT 到子网设备,
+# 并在 LAN 侧对映射流量做 masquerade。stdout 输出 {"result":"ok","version":N}。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+NFT_FILE="/etc/nftables.d/portmap.nft"
+STATE_DIR="/etc/portmap"
+STATE_FILE="${STATE_DIR}/state.json"
+MARK="0x4d5052"
+MAX_RULES=64
+
+VER=""
+fail() {
+	if [ -n "$VER" ]; then
+		printf '{"result":"failed","error":"%s","version":%s}\n' "$1" "$VER"
+	else
+		printf '{"result":"failed","error":"%s"}\n' "$1"
+	fi
+	exit 1
+}
+
+json_get() {
+	printf '%s' "$params" | jsonfilter -e "$1" 2>/dev/null
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+valid_ipv4() {
+	awk -v v="$1" '
+	function check(ip, a,   i) {
+		if (split(ip, a, ".") != 4) return 0
+		for (i = 1; i <= 4; i++) {
+			if (a[i] !~ /^(0|[1-9][0-9]*)$/ || a[i] + 0 > 255) return 0
+		}
+		return 1
+	}
+	BEGIN { exit !check(v) }
+	' </dev/null
+}
+
+params=$(cat)
+[ -n "$params" ] || fail missing_params
+
+version=$(json_get '@.version')
+is_uint "$version" || fail invalid_version
+[ "${#version}" -le 9 ] || fail invalid_version
+version=$(printf '%s' "$version" | sed 's/^0*//')
+[ -n "$version" ] || version=0
+VER="$version"
+
+# 读取本地已应用版本/指纹
+state_version=""
+state_fp=""
+if [ -f "$STATE_FILE" ]; then
+	state_version=$(jsonfilter -e '@.version' < "$STATE_FILE" 2>/dev/null)
+	state_fp=$(jsonfilter -e '@.fingerprint' < "$STATE_FILE" 2>/dev/null)
+fi
+is_uint "$state_version" || state_version=0
+if [ "$version" -lt "$state_version" ]; then
+	printf '{"result":"ok","version":%s}\n' "$state_version"
+	exit 0
+fi
+
+# 读取本地隧道信息
+tunname=$(uci -q get easytier.@easytier[0].tunname)
+[ -n "$tunname" ] || tunname="easytier-tun"
+ipaddr=$(uci -q get easytier.@easytier[0].ipaddr)
+vip=${ipaddr%%/*}
+[ -n "$vip" ] || vip=$(jsonfilter -e '@.virtual_ip' < /etc/easytier/relay_client.json 2>/dev/null)
+landev=$(uci -q get network.lan.device)
+[ -n "$landev" ] || landev=$(uci -q get network.lan.ifname)
+landev=$(printf '%s' "$landev" | awk '{print $1}')
+[ -n "$landev" ] || landev="br-lan"
+
+tmp_rules="/tmp/portmap.rules.$$"
+tmp_body="/tmp/portmap.body.$$"
+tmp_nft="/etc/nftables.d/portmap.nft.tmp.$$"
+tmp_check="/tmp/portmap.check.$$"
+cleanup() {
+	rm -f "$tmp_rules" "$tmp_body" "$tmp_nft" "$tmp_check" 2>/dev/null
+}
+trap cleanup EXIT
+
+: > "$tmp_rules"
+rule_count=0
+while [ "$rule_count" -lt "$MAX_RULES" ]; do
+	proto=$(json_get "@.rules[$rule_count].protocol")
+	[ -n "$proto" ] || break
+	case "$proto" in
+		tcp|udp|all) ;;
+		*) fail invalid_protocol ;;
+	esac
+	ts=$(json_get "@.rules[$rule_count].tunnelPortStart")
+	te=$(json_get "@.rules[$rule_count].tunnelPortEnd")
+	tip=$(json_get "@.rules[$rule_count].targetIp")
+	tps=$(json_get "@.rules[$rule_count].targetPortStart")
+	tpe=$(json_get "@.rules[$rule_count].targetPortEnd")
+	for v in "$ts" "$te" "$tps" "$tpe"; do
+		is_uint "$v" || fail invalid_port
+		[ "$v" -ge 1 ] && [ "$v" -le 65535 ] || fail invalid_port
+	done
+	[ "$te" -ge "$ts" ] || fail invalid_port_range
+	[ "$tpe" -ge "$tps" ] || fail invalid_port_range
+	[ $((te - ts)) -eq $((tpe - tps)) ] || fail port_range_mismatch
+	valid_ipv4 "$tip" || fail invalid_target_ip
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$proto" "$ts" "$te" "$tip" "$tps" "$tpe" >> "$tmp_rules"
+	rule_count=$((rule_count + 1))
+done
+
+# 第 65 条存在则拒绝
+if [ -n "$(json_get "@.rules[$rule_count].protocol")" ]; then
+	fail too_many_rules
+fi
+
+fingerprint=$(md5sum "$tmp_rules" 2>/dev/null | awk '{print $1}')
+[ -n "$fingerprint" ] || fingerprint="empty"
+
+if [ "$version" -eq "$state_version" ] && [ "$fingerprint" = "$state_fp" ]; then
+	if [ "$rule_count" -eq 0 ]; then
+		[ ! -f "$NFT_FILE" ] && ! nft list chain inet fw4 portmap_prerouting >/dev/null 2>&1 && {
+			printf '{"result":"ok","version":%s}\n' "$version"
+			exit 0
+		}
+	else
+		nft list chain inet fw4 portmap_prerouting >/dev/null 2>&1 && {
+			printf '{"result":"ok","version":%s}\n' "$version"
+			exit 0
+		}
+	fi
+fi
+
+if [ "$rule_count" -gt 0 ]; then
+	valid_ipv4 "$vip" || fail no_tunnel_ip
+	awk -v tun="$tunname" -v vip="$vip" -v mark="$MARK" '
+	function emit(proto, start, end, target, tstart,   p, n, arr, j, port, tport) {
+		n = split((proto == "all" ? "tcp udp" : proto), arr, " ")
+		for (j = 1; j <= n; j++) {
+			for (port = start; port <= end; port++) {
+				tport = tstart + (port - start)
+				printf "    iifname \"%s\" ip daddr %s %s dport %d ct mark set %s dnat ip to %s:%d\n", tun, vip, arr[j], port, mark, target, tport
+			}
+		}
+	}
+	{
+		emit($1, $2 + 0, $3 + 0, $4, $5 + 0)
+	}
+	' "$tmp_rules" > "$tmp_body" || fail generate_failed
+
+	mkdir -p /etc/nftables.d || fail nft_dir_failed
+	{
+		echo "chain portmap_prerouting {"
+		echo "    type nat hook prerouting priority dstnat - 10; policy accept;"
+		cat "$tmp_body"
+		echo "}"
+		echo "chain portmap_postrouting {"
+		echo "    type nat hook postrouting priority srcnat + 10; policy accept;"
+		echo "    oifname \"$landev\" ct mark $MARK masquerade"
+		echo "}"
+	} > "$tmp_nft" || fail write_failed
+
+	{
+		echo "table inet portmap_check {"
+		cat "$tmp_nft"
+		echo "}"
+	} > "$tmp_check"
+	nft -c -f "$tmp_check" >/dev/null 2>&1 || fail nft_syntax_error
+else
+	: > "$tmp_nft"
+fi
+
+backup=""
+if [ -f "$NFT_FILE" ]; then
+	backup="/tmp/portmap.backup.$$"
+	cp -f "$NFT_FILE" "$backup" 2>/dev/null || backup=""
+fi
+
+if [ "$rule_count" -gt 0 ]; then
+	mv -f "$tmp_nft" "$NFT_FILE" || { cleanup; fail write_failed; }
+else
+	rm -f "$NFT_FILE"
+fi
+
+/etc/init.d/firewall restart >/dev/null 2>&1 || {
+	if [ -n "$backup" ]; then
+		cp -f "$backup" "$NFT_FILE" 2>/dev/null
+	else
+		rm -f "$NFT_FILE"
+	fi
+	/etc/init.d/firewall restart >/dev/null 2>&1
+	rm -f "$backup"
+	fail firewall_reload_failed
+}
+
+if [ "$rule_count" -gt 0 ]; then
+	nft list chain inet fw4 portmap_prerouting >/dev/null 2>&1 || {
+		if [ -n "$backup" ]; then
+			cp -f "$backup" "$NFT_FILE" 2>/dev/null
+		else
+			rm -f "$NFT_FILE"
+		fi
+		/etc/init.d/firewall restart >/dev/null 2>&1
+		rm -f "$backup"
+		fail nft_apply_failed
+	}
+fi
+rm -f "$backup"
+
+mkdir -p "$STATE_DIR" || fail state_dir_failed
+printf '{"version":%s,"fingerprint":"%s","updated_at":%s}\n' \
+	"$version" "$fingerprint" "$(date +%s)" > "${STATE_FILE}.tmp.$$" || fail state_write_failed
+mv -f "${STATE_FILE}.tmp.$$" "$STATE_FILE" || fail state_write_failed
+
+printf '{"result":"ok","version":%s}\n' "$version"
+exit 0
