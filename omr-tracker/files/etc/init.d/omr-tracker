@@ -268,11 +268,19 @@ start_interface() {
 	_launch_tracker $1
 }
 
+# 聚合模式下先跳过 omrvpn 启动其余接口, 避免 omrvpn 被重复创建实例
+_launch_tracker_aggregate_other() {
+	[ "$1" = "omrvpn" ] && return 0
+	_launch_tracker "$1"
+}
+
 # 聚合模式
 omr_tracker_aggregate() {
 	if [ "$(uci -q get network.globals.multipath)" = "enable" ]; then
 		config_load network
-		config_foreach _launch_tracker interface
+		# omrvpn 探测优先启动, 让聚合隧道状态尽快写入 tracker-ovpn.json
+		_launch_tracker omrvpn
+		config_foreach _launch_tracker_aggregate_other interface
 	fi
 }
 
@@ -318,8 +326,6 @@ start_service() {
 		logger -t "OMR" "<omr-tracker> Launching..."
 	
 		count=1111
-	
-		_launch_dns_tracker																# 启动dns检测服务
 
 		local work_mode=$(uci get global.global.mode)									# 获取工作模式
 		[ -z "${work_mode}" ] && {
@@ -341,6 +347,9 @@ start_service() {
 
 		# 检查管理平台连通性（所有模式共用）
 		_launch_server_tracker
+
+		# DNS 检测放在隧道/接口探测之后启动, 避免串行 sleep 拖慢 omrvpn 首次状态写入
+		_launch_dns_tracker
 
 		logger -t "OMR" "<omr-tracker> ${work_mode} launched"
 

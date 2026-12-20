@@ -1,0 +1,52 @@
+#!/bin/sh
+#
+# 动作: 同步服务器公告(announcement_set)
+#
+# version: 1
+# timeout: 10
+# params: items=[{id, content, created_at}], 最多 10 条
+#
+# 校验后原子写入 /etc/oui-announcements.json,
+# 由首页和管理平台页面通过 mqtt.get_announcements 读取。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+OUT_FILE="/etc/oui-announcements.json"
+MAX_ITEMS=10
+
+fail() {
+	printf '{"result":"failed","error":"%s"}\n' "$1"
+	exit 1
+}
+
+json_get() {
+	printf '%s' "$params" | jsonfilter -e "$1" 2>/dev/null
+}
+
+params=$(cat)
+[ -n "$params" ] || fail missing_params
+
+# 第 11 条存在则拒绝, 服务端最多发布 10 条
+overflow=$(json_get "@.items[$MAX_ITEMS]")
+[ -z "$overflow" ] || fail too_many_items
+
+# 逐条校验 content 非空(首尾空白忽略)
+i=0
+while [ "$i" -lt "$MAX_ITEMS" ]; do
+	item=$(json_get "@.items[$i]")
+	[ -n "$item" ] || break
+	content=$(printf '%s' "$item" | jsonfilter -e '@.content' 2>/dev/null)
+	content=$(printf '%s' "$content" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+	[ -n "$content" ] || fail empty_content
+	i=$((i + 1))
+done
+
+tmp="${OUT_FILE}.tmp.$$"
+printf '%s\n' "$params" > "$tmp" || fail write_failed
+mv -f "$tmp" "$OUT_FILE" || {
+	rm -f "$tmp"
+	fail write_failed
+}
+
+printf '{"result":"ok"}\n'
+exit 0

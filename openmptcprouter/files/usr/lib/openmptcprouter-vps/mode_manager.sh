@@ -159,6 +159,8 @@ teardown_all() {
 
 	# tracker 先停, 避免它在规则/路由尚未稳定的中间态上重算
 	/etc/init.d/omr-tracker stop >/dev/null 2>&1
+	# 清理上一轮探测结果, 避免模式切换期间网页读到过期状态
+	rm -f /tmp/tracker-ovpn/tracker-ovpn.json
 
 	# 先停 mwan3(避免它继续响应 ifdown 事件), 再停聚合隧道, 最后清单卡规则
 	stop_mode_balance
