@@ -245,8 +245,8 @@ load_config() {
 	config_get CMD_DB mqtt cmd_db "$CMD_DB_DEFAULT"
 	# VPS 管理接口 IP/域名, 用于自动拉取 CA 和账号
 	config_get SERVER_IP mqtt server_ip
-	# VPS 管理接口端口, 一般 HTTPS 为 443
-	config_get SERVER_PORT mqtt server_port
+	# VPS 管理接口端口, 默认 65333 (管理平台 HTTPS 接口)
+	config_get SERVER_PORT mqtt server_port 65333
 	# 管理接口 Basic 认证用户名, 默认 openmptcprouter
 	config_get API_USER mqtt api_user openmptcprouter
 	# 是否允许从服务器自动拉取 CA 与账号密码, 默认 1

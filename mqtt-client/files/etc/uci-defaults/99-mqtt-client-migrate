@@ -1,7 +1,7 @@
 #!/bin/sh
 # 升级兼容:
 #   0. 采集器脚本改名为 <模块>-<类型>, 清理旧版本随包安装的文件
-#   1. 旧配置只有 host, 补齐 server_ip/server_port
+#   1. 旧配置只有 host, 补齐 server_ip
 #   2. 旧的 enabled 开关迁移为 enable
 
 # 采集器按目录扫描执行, 旧文件名残留会导致同一采集器跑两遍; 只删包内安装过的名字,
@@ -24,9 +24,8 @@ if [ -z "$server_ip" ]; then
 	host=$(uci -q get mqtt-client.mqtt.host)
 	if [ -n "$host" ]; then
 		uci -q set mqtt-client.mqtt.server_ip="$host"
-		uci -q set mqtt-client.mqtt.server_port='443'
 		changed=1
-		logger -t mqtt-client "migrated server_ip=${host} server_port=443 for mqtt bootstrap"
+		logger -t mqtt-client "migrated server_ip=${host} for mqtt bootstrap"
 	fi
 fi
 
