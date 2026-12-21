@@ -1,0 +1,27 @@
+#!/bin/sh
+#
+# 采集器: 设备本地服务端口配置(channel: settings)
+#
+# 输出 port/local 实体, 服务端终端代理/设备网页代理据此获取目标端口。
+# 端口配置统一存放在 /etc/config/port, 缺失时回退默认值。
+
+# channel: settings
+
+read_port() {
+	local value
+
+	value=$(uci -q get "port.$1.port" 2>/dev/null)
+	case "$value" in
+		''|*[!0-9]*) value=$2 ;;
+	esac
+	[ "$value" -ge 1 ] 2>/dev/null && [ "$value" -le 65535 ] 2>/dev/null || value=$2
+	printf '%s' "$value"
+}
+
+web_http=$(read_port web_http 80)
+web_https=$(read_port web_https 443)
+ttyd=$(read_port ttyd 7681)
+ssh=$(read_port ssh 22)
+
+printf '{"kind":"port","name":"local","web_http":%s,"web_https":%s,"ttyd":%s,"ssh":%s}\n' \
+	"$web_http" "$web_https" "$ttyd" "$ssh"

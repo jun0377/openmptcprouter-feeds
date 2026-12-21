@@ -252,6 +252,12 @@ load_config() {
 	# 是否允许从服务器自动拉取 CA 与账号密码, 默认 1
 	config_get_bool BOOTSTRAP mqtt bootstrap 1
 
+	# 端口统一从 /etc/config/port 读取, mqtt-client 旧字段仅作回退
+	port_api=$(uci -q get port.api.port 2>/dev/null)
+	[ -n "$port_api" ] && SERVER_PORT="$port_api"
+	port_mqtt=$(uci -q get port.mqtt.port 2>/dev/null)
+	[ -n "$port_mqtt" ] && PORT="$port_mqtt"
+
 	[ -n "$SN" ] || SN=$(uci -q get openmptcprouter.settings.serial)
 	# 服务器 ACL 使用用户名匹配主题, 设备用户名必须等于 SN
 	[ -n "$USERNAME" ] || USERNAME="$SN"
@@ -486,7 +492,10 @@ pre() {
 		changed=1
 	}
 	[ -n "$new_port" ] && [ "$new_port" != "$PORT" ] && {
-		uci -q set mqtt-client.mqtt.port="$new_port"
+		if [ -n "$(uci -q get port.mqtt)" ]; then
+			uci -q set port.mqtt.port="$new_port"
+			uci -q commit port
+		fi
 		changed=1
 	}
 	[ -n "$new_tls" ] && [ "$new_tls" != "$TLS" ] && {
