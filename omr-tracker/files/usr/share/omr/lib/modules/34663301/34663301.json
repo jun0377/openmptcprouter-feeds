@@ -1,0 +1,300 @@
+{
+  "schema": 1,
+  "module": {
+    "vid": "3466",
+    "pid": "3301",
+    "name": "TD-Tech 5G"
+  },
+  "commands": {
+    "echo_on": {
+      "cmd": "ATE1",
+      "desc": "打开串口回显"
+    },
+    "modem_info": {
+      "cmd": "ATI",
+      "desc": "读取模组型号"
+    },
+    "urc_off": {
+      "cmd": "AT^CURC=0",
+      "desc": "关闭模组主动上报(URC)"
+    },
+    "netnum_get": {
+      "cmd": "AT^SETNETNUM?",
+      "desc": "查询模组网口数量"
+    },
+    "netnum_set": {
+      "cmd": "AT^SETNETNUM={num}",
+      "desc": "设置模组网口数量",
+      "args": ["num"]
+    },
+    "usbmode_get": {
+      "cmd": "AT^SETMODE?",
+      "desc": "查询模组工作模式"
+    },
+    "usbmode_set": {
+      "cmd": "AT^SETMODE={mode}",
+      "desc": "设置模组工作模式",
+      "args": ["mode"]
+    },
+    "hotplug_get": {
+      "cmd": "AT^TDSIMHP?",
+      "desc": "查询SIM热插拔检测状态"
+    },
+    "hotplug_set": {
+      "cmd": "AT^TDSIMHP={value}",
+      "desc": "设置SIM热插拔检测",
+      "args": ["value"]
+    },
+    "pcie_init": {
+      "cmd": "AT^TDPMCFG=1,0,0,0",
+      "desc": "配置低功耗/唤醒参数"
+    },
+    "cfun_off": {
+      "cmd": "AT+CFUN=0",
+      "desc": "进入飞行模式(关闭射频)"
+    },
+    "cfun_on": {
+      "cmd": "AT+CFUN=1",
+      "desc": "退出飞行模式(开启射频)"
+    },
+    "reset": {
+      "cmd": "AT^RESET",
+      "desc": "软重启模组",
+      "expect": "none"
+    },
+
+    "e5stick_get": {
+      "cmd": "AT^SETE5STICK?",
+      "desc": "查询模组拨号方式是E5模式还是stick模式"
+    },
+    "e5stick_set_on": {
+      "cmd": "AT^SETE5STICK=1",
+      "desc": "开启E5路由模式"
+    },
+    "e5stick_set_off": {
+      "cmd": "AT^SETE5STICK=0",
+      "desc": "关闭E5路由模式(普通stick模式)"
+    },
+    "ipfilter_get": {
+      "cmd": "AT^IPFILTERSWITCH?",
+      "desc": "查询IP过滤开关状态"
+    },
+    "ipfilter_off": {
+      "cmd": "AT^IPFILTERSWITCH=0",
+      "desc": "关闭IP过滤"
+    },
+    "tdcfg_get": {
+      "cmd": "AT^TDCFG?",
+      "desc": "查询E5的USB/网口工作模式与网段配置"
+    },
+    "tdcfg_mode_e5": {
+      "cmd": "AT^TDCFG=\"infcfg\",\"mode\",2",
+      "desc": "配置E5的 USB/网口工作模式"
+    },
+    "tdcfg_mode_stick": {
+      "cmd": "AT^TDCFG=\"infcfg\",\"mode\",1",
+      "desc": "配置E5的 USB/网口工作模式"
+    },
+    "tdcfg_postroute": {
+      "cmd": "AT^TDCFG=\"infcfg\",\"PostRoute\",{value}",
+      "desc": "配置E5的 USB/网口工作模式",
+      "args": ["value"]
+    },
+    "tdcfg_lhcm": {
+      "cmd": "AT^TDCFG=\"infcfg\",\"lhcm\",{lhcm}",
+      "desc": "配置E5的 USB/网口工作模式",
+      "args": ["lhcm"]
+    },
+    "autodial_get": {
+      "cmd": "AT^SETAUTODIAL?",
+      "desc": "查询自动拨号开关及APN/鉴权配置"
+    },
+    "autodial_off": {
+      "cmd": "AT^SETAUTODIAL=0",
+      "desc": "关闭自动拨号"
+    },
+    "autodial_on": {
+      "cmd": "AT^SETAUTODIAL=1,1,\"IP\",\"{apn}\",\"{user}\",\"{passwd}\",{auth_type}",
+      "desc": "开启自动拨号(APN={apn_disp},鉴权={auth_name})",
+      "args": ["apn", "user", "passwd", "auth_type", "apn_disp", "auth_name"]
+    },
+
+    "sim_status": {
+      "cmd": "AT^SIMSQ?",
+      "desc": "查 SIM卡状态(是否在位/就绪)"
+    },
+    "iccid": {
+      "cmd": "AT^ICCID?",
+      "desc": "读取SIM 卡ICCID"
+    },
+    "imsi": {
+      "cmd": "AT+CIMI",
+      "desc": "读取IMSI"
+    },
+    "cgsn": {
+      "cmd": "AT+CGSN",
+      "desc": "读取模组IMEI/SN"
+    },
+    "plmn_get": {
+      "cmd": "AT^EONS=1",
+      "desc": "开启运营商名称上报"
+    },
+    "cgatt": {
+      "cmd": "AT+CGATT?",
+      "desc": "查询是否已附着网络"
+    },
+    "cgact": {
+      "cmd": "AT+CGACT?",
+      "desc": "查询PDP承载激活状态"
+    },
+    "cgpaddr": {
+      "cmd": "AT+CGPADDR=1",
+      "desc": "查询PDP承载1的IP 地址"
+    },
+    "c5greg": {
+      "cmd": "AT+C5GREG?",
+      "desc": "查询5G网络注册状态"
+    },
+    "cereg": {
+      "cmd": "AT+CEREG?",
+      "desc": "查询4G/LTE网络注册状态"
+    },
+    "hcsq": {
+      "cmd": "AT^HCSQ?",
+      "desc": "查询信号质量(RSRP/SINR 等)"
+    },
+    "hfreqinfo": {
+      "cmd": "AT^HFREQINFO?",
+      "desc": "查询当前频点、带宽和频段"
+    },
+    "monsc": {
+      "cmd": "AT^MONSC",
+      "desc": "查询当前服务小区信息"
+    },
+    "monnc": {
+      "cmd": "AT^MONNC",
+      "desc": "查询相邻小区信息"
+    },
+
+    "syscfgex_get": {
+      "cmd": "AT^SYSCFGEX?",
+      "desc": "查询当前网络制式(LTE/SA/NSA/AUTO)"
+    },
+    "syscfgex_lte": {
+      "cmd": "AT^SYSCFGEX=\"03\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
+      "desc": "设置网络制式:仅 LTE"
+    },
+    "syscfgex_sa": {
+      "cmd": "AT^SYSCFGEX=\"08\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
+      "desc": "设置网络制式:仅 5G SA"
+    },
+    "syscfgex_5g4g": {
+      "cmd": "AT^SYSCFGEX=\"0803\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
+      "desc": "设置网络制式: 5G+4G(NSA/AUTO,具体由 C5GOPTION 决定)"
+    },
+    "c5goption_get": {
+      "cmd": "AT^C5GOPTION?",
+      "desc": "查询 5G SA/NSA 选项"
+    },
+    "c5goption_only_sa": {
+      "cmd": "AT^C5GOPTION=1,0,1",
+      "desc": "设置 5G 选项:仅 SA"
+    },
+    "c5goption_only_nsa": {
+      "cmd": "AT^C5GOPTION=0,1,0",
+      "desc": "设置 5G 选项:仅 NSA"
+    },
+    "c5goption_auto": {
+      "cmd": "AT^C5GOPTION=1,1,1",
+      "desc": "设置 5G 选项:AUTO(SA+NSA)"
+    },
+
+    "cgdcont_get": {
+      "cmd": "AT+CGDCONT?",
+      "desc": "查询PDP上下文(APN)配置"
+    },
+    "cgdcont_set": {
+      "cmd": "AT+CGDCONT=1,\"IPV4V6\",\"{apn}\"",
+      "desc": "设置 PDP 上下文(APN)",
+      "args": ["apn"]
+    },
+    "authdata_get": {
+      "cmd": "AT^AUTHDATA?",
+      "desc": "查询鉴权参数(用户名/密码/PAP/CHAP)"
+    },
+    "authdata_none": {
+      "cmd": "AT^AUTHDATA=1,0,",
+      "desc": "设置鉴权参数(用户名/密码/PAP/CHAP)"
+    },
+    "authdata_pap": {
+      "cmd": "AT^AUTHDATA=1,1,\"\",\"{user}\",\"{passwd}\"",
+      "desc": "设置鉴权参数(用户名/密码/PAP/CHAP)",
+      "args": ["user", "passwd"]
+    },
+    "authdata_chap": {
+      "cmd": "AT^AUTHDATA=1,2,\"\",\"{user}\",\"{passwd}\"",
+      "desc": "设置鉴权参数(用户名/密码/PAP/CHAP)",
+      "args": ["user", "passwd"]
+    },
+
+    "nrfreqlock_get": {
+      "cmd": "AT^NRFREQLOCK?",
+      "desc": "查询 5G 锁频/锁小区配置"
+    },
+    "nr_unlock": {
+      "cmd": "AT^NRFREQLOCK=0",
+      "desc": "解锁 5G 频段/小区"
+    },
+    "nr_arfcn_lock": {
+      "cmd": "AT^NRFREQLOCK=1,0,1,\"{band}\",\"{freq}\",\"{scs}\"",
+      "desc": "锁定 5G 频段+频点",
+      "args": ["band", "freq", "scs"]
+    },
+    "nr_pci_lock": {
+      "cmd": "AT^NRFREQLOCK=2,{forbid},{count},\"{bands}\",\"{freqs}\",\"{scs}\",\"{pcids}\"",
+      "desc": "锁定 5G 小区(PCI)",
+      "args": ["forbid", "count", "bands", "freqs", "scs", "pcids"]
+    },
+    "nr_band_lock": {
+      "cmd": "AT^NRFREQLOCK=3,0,{count},\"{bands}\"",
+      "desc": "锁定 5G 频段 n{bands}",
+      "args": ["count", "bands"]
+    },
+    "ltefreqlock_get": {
+      "cmd": "AT^LTEFREQLOCK?",
+      "desc": "查询 LTE 锁频/锁小区配置"
+    },
+    "lte_unlock": {
+      "cmd": "AT^LTEFREQLOCK=0",
+      "desc": "解锁 LTE 频段/小区"
+    },
+    "lte_arfcn_lock": {
+      "cmd": "AT^LTEFREQLOCK=1,0,1,\"{band}\",\"{freq}\"",
+      "desc": "锁定 LTE 频段+频点",
+      "args": ["band", "freq"]
+    },
+    "lte_pci_lock": {
+      "cmd": "AT^LTEFREQLOCK=2,{forbid},{count},\"{bands}\",\"{freqs}\",\"{pcids}\"",
+      "desc": "锁定 LTE 小区(PCI)",
+      "args": ["forbid", "count", "bands", "freqs", "pcids"]
+    },
+    "lte_band_lock": {
+      "cmd": "AT^LTEFREQLOCK=3,0,{count},\"{bands}\"",
+      "desc": "锁定 LTE 频段 B{bands}",
+      "args": ["count", "bands"]
+    },
+
+    "ndisdup_up": {
+      "cmd": "AT^NDISDUP=1,1",
+      "desc": "发起 NDIS 主机拨号"
+    },
+    "ndisdup_down": {
+      "cmd": "AT^NDISDUP=1,0",
+      "desc": "停止 NDIS 拨号"
+    },
+    "ndisdup_cid8_up": {
+      "cmd": "AT^NDISDUP=8,1",
+      "desc": "发起 NDIS 主机拨号(CID 8)"
+    }
+  }
+}

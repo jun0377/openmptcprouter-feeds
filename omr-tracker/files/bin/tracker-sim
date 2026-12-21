@@ -867,7 +867,7 @@ function _main()
         # 根据VID:PID加载模组对应的AT指令脚本
         [ ! -z ${VID} ] && [ ! -z ${PID} ] && {
 
-            ATCMD_FILE=/usr/share/omr/lib/${VID}${PID}.sh
+            ATCMD_FILE=/usr/share/omr/lib/modules/${VID}${PID}/${VID}${PID}.sh
             [ ! -f ${ATCMD_FILE} ] && {
                 _log "${ATCMD_FILE} is not exist!"
                 continue;
