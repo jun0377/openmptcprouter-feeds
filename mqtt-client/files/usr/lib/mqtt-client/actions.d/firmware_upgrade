@@ -1,0 +1,33 @@
+#!/bin/sh
+#
+# 动作: 远程 OTA 强制升级(firmware_upgrade)
+#
+# version: 1
+# timeout: 20
+# params: version=YYYYMMDD-HHMMSS, md5=32位小写十六进制,
+#         filename=升级包文件名, size=字节数
+#
+# 强制升级保留当前配置: 校验参数并后台启动 ota-upgrade 任务后立即返回 ok;
+# 后台下载/MD5校验/镜像校验失败时由 worker 补发 failed ack。
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+params=$(cat)
+cmd_id="$MQTT_CMD_ID"
+
+json_get() {
+	printf '%s' "$params" | jsonfilter -e "$1" 2>/dev/null
+}
+
+version=$(json_get '@.version')
+md5=$(json_get '@.md5')
+filename=$(json_get '@.filename')
+size=$(json_get '@.size')
+
+out=$(/usr/bin/ota-upgrade start --mode force --version "$version" --md5 "$md5" \
+	--filename "$filename" --size "$size" --cmd-id "$cmd_id" 2>/dev/null)
+if [ -n "$out" ]; then
+	printf '%s\n' "$out"
+	exit 0
+fi
+printf '{"result":"failed","error":"start_failed"}\n'
