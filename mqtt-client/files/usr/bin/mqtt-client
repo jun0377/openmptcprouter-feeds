@@ -1194,14 +1194,17 @@ run() {
 	trap 'kill_children' EXIT
 	trap 'kill_children; exit 0' TERM INT
 
-	listen_commands
-
-	# 订阅进程退出说明连接断开或认证失败, 交由 procd 重启
-	write_state failed 0 0
-	log "command subscription ended, waiting for restart"
-
-	kill_children
-	wait "$HB_PID" 2>/dev/null
+	# 订阅进程退出说明连接断开或认证失败, 进程内退避重连;
+	# 不能立即退出, 否则服务端短时不可达会耗尽 procd respawn 配额导致服务永久停止
+	local sub_retries=0
+	while :; do
+		listen_commands
+		sub_retries=$((sub_retries + 1))
+		if [ "$sub_retries" -eq 1 ] || [ $((sub_retries % 12)) -eq 0 ]; then
+			log "command subscription ended, retry in 5s"
+		fi
+		sleep 5
+	done
 }
 
 case "$1" in
