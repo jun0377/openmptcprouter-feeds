@@ -14,7 +14,7 @@
 #   NC_GSM / NC_WCDMA / NC_LTE / NC_NR
 #
 # UCI 配置(位于 sim.<sim>):
-#   neighborDbEnable   1/true 开启, 默认关闭
+#   pciAutoSelect      1/true 开启自动优选小区时才启用本数据库, 默认关闭
 #   neighborMaxRounds  最多保留轮数, 默认 360, 范围 10~10000
 #
 # 性能约定: 每轮只启动一次 awk(生成 SQL)和一次 sqlite3(执行事务),
@@ -50,19 +50,20 @@ function _sim_db_log()
 function sim_db_config()
 {
     local sim="$1"
-    local enable="" max=""
+    local auto_select="" max=""
 
     if command -v config_get >/dev/null 2>&1; then
-        config_get enable "$sim" neighborDbEnable
+        config_get auto_select "$sim" pciAutoSelect
         config_get max "$sim" neighborMaxRounds
     else
-        enable=$(uci -q get "sim.${sim}.neighborDbEnable" 2>/dev/null)
+        auto_select=$(uci -q get "sim.${sim}.pciAutoSelect" 2>/dev/null)
         max=$(uci -q get "sim.${sim}.neighborMaxRounds" 2>/dev/null)
     fi
 
-    case "$enable" in
+    # 只有开启自动优选小区(pciAutoSelect=1/true)时才允许入库
+    case "$auto_select" in
         1|true) SIM_DB_ENABLE=1 ;;
-        *) SIM_DB_ENABLE=0 ;;
+        *) SIM_DB_ENABLE=0; return 0 ;;
     esac
 
     case "$max" in

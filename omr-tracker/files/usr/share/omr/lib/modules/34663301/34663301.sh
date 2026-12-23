@@ -1136,6 +1136,12 @@ function atcmd_get_auto_pci_result()
     AUTO_NR_PCID="" AUTO_NR_BAND="" AUTO_NR_FREQ="" AUTO_NR_SCS=""
     AUTO_LTE_PCID="" AUTO_LTE_BAND="" AUTO_LTE_FREQ=""
 
+    # 只有开启自动优选小区时才使用结果文件, 避免残留的 autoPciSelect 覆盖手动锁多个小区
+    local auto_select=$(uci -q get sim.$ifname.pciAutoSelect)
+    if [ "$auto_select" != "1" ] && [ "$auto_select" != "true" ]; then
+        return 0
+    fi
+
     local select_file=$(atcmd_auto_pci_select_file)
     [ -f "${select_file}" ] || return 0
 
