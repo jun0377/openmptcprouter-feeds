@@ -193,7 +193,7 @@ function check_dial
     }
 }
 
-# 优选小区策略, 探测过程中的小区信息保存到/tmp/tracker-sim/simx/autoPciSelect文件中
+# 优选小区策略, 探测过程中的小区信息保存到/tmp/tracker-sim/simx.autoPciSelect文件中
 # {
 #     "start_timestamp": 1790477989,        // 探测开始时间戳
 #     "stop_timestamp": 1790477389,         // 探测结束时间戳
@@ -251,7 +251,18 @@ function atcmd_pci_auto_select
     if [ "${elapsed}" -lt "${timeout}" ]; then
         # 未超时: 记录本轮探测到的驻留小区与所有相邻小区
         atcmd_pci_auto_select_record "${now}" || return 1
-        _log "pci_auto_select: probing round $(jq '.pci_data | length' ${select_file}), remain $(( timeout - elapsed ))s"
+        # 每轮探测结束输出一次本轮结果日志(按 RSRP 从强到弱排序)
+        local round_no=$(jq '.pci_data | length' "${select_file}")
+        local round_result=$(jq -r '
+            (.pci_data | length) as $n
+            | .pci_data[$n - 1]
+            | (([.nr_pci[]? | {t:"NR", a:(.arfcn|tostring), p:(.pci|tostring), r:(.rsrp // "-")}]
+                + [.lte_pci[]? | {t:"LTE", a:(.arfcn|tostring), p:(.pci|tostring), r:(.rsrp // "-")}])
+               | sort_by([(-1 * ((.r // "") | (tonumber? // -999))), .t, .a, .p])
+               | map("\(.t) \(.p)(\(.a) \(.r)dBm)"))
+            | if length == 0 then "无可用小区" else join(", ") end
+        ' "${select_file}" 2>/dev/null)
+        _log "pci_auto_select: probing round ${round_no} done, remain $(( timeout - elapsed ))s, result: ${round_result:-无可用小区}"
         return 0
     fi
 
@@ -299,13 +310,16 @@ function atcmd_pci_auto_select_record
         def pci_dec: if . == null or . == "" then "" else hex2dec end;
         def nr_cell: {arfcn: (.arfcn // ""), pci: (.pci | pci_dec | tostring), rsrp: (.rsrp // ""), rsrq: (.rsrq // ""), sinr: (.sinr // "")};
         def lte_cell: {arfcn: (.arfcn // ""), pci: (.pci | pci_dec | tostring), rsrp: (.rsrp // ""), rsrq: (.rsrq // ""), rxlev: ((.rxlev // .rssi) // "")};
+        # 本轮小区按信号强度(RSRP)从强到弱排序, 空值/无效值排最后
+        def rsrp_num: ((.rsrp // "") | (tonumber? // -999));
+        def sort_round: sort_by([(-1 * rsrp_num), (.arfcn | tostring), (.pci | tostring)]);
         ($monsc // {}) as $sc | ($monnc // {}) as $nc
         | {
             timestamp: $ts,
             nr_pci: ([(if $sc.rat == "NR/SA" then $sc.cell elif $sc.rat == "NR/NSA" then $sc.nr_cell else null end)] + ($nc.nr // [])
-                     | map(select(. != null and (.arfcn // "") != "")) | map(nr_cell) | unique_by(.arfcn + ":" + .pci)),
+                     | map(select(. != null and (.arfcn // "") != "")) | map(nr_cell) | unique_by(.arfcn + ":" + .pci) | sort_round),
             lte_pci: ([(if $sc.rat == "LTE" then $sc.cell elif $sc.rat == "NR/NSA" then $sc.lte_cell else null end)] + ($nc.lte // [])
-                     | map(select(. != null and (.arfcn // "") != "")) | map(lte_cell) | unique_by(.arfcn + ":" + .pci))
+                     | map(select(. != null and (.arfcn // "") != "")) | map(lte_cell) | unique_by(.arfcn + ":" + .pci) | sort_round)
         }') || {
         _log "pci_auto_select: build round data failed"
         return 1
@@ -318,18 +332,19 @@ function atcmd_pci_auto_select_record
     return 0
 }
 
-# 统计并选出最稳定的小区
-# 参数: RAT NR/LTE, 排除的PCI列表(空格分隔), 统计文件
-# 输出: 频点 十进制PCI 频段 出现次数 最强RSRP (无可用小区时无输出)
+# 统计所有探测轮次并选出前 N 个最稳定小区(跨 NR/LTE 统一排序)
+# 排序规则: 出现次数降序 -> 最强 RSRP 降序 -> NR 优先 -> 频点升序 -> PCI 升序
+# 参数: 排除的PCI列表(空格分隔), 统计文件, 优选数量(1-5)
+# 输出: 每行 RAT<TAB>频点<TAB>十进制PCI<TAB>频段<TAB>出现次数<TAB>最强RSRP
 # 频段映射表按界面可选频段内置, 表外频段跳过
 function atcmd_pci_auto_select_pick
 {
-    local rat=$1
-    local exclude=$2
-    local stat_file=$3
+    local exclude=$1
+    local stat_file=$2
+    local limit=$3
 
-    awk -F'\t' -v rat="${rat}" -v excl="${exclude}" '
-        function arfcn_band(arfcn,   i, r) {
+    awk -F'\t' -v excl="${exclude}" -v limit="${limit}" '
+        function arfcn_band(rat, arfcn,   i, r) {
             if (rat == "NR") {
                 for (i = 1; i <= nr_num; i++) {
                     split(nr_range[i], r, ":")
@@ -343,34 +358,62 @@ function atcmd_pci_auto_select_pick
             }
             return ""
         }
+        function better(x, y) {
+            if (c_count[x] != c_count[y]) return c_count[x] > c_count[y]
+            if (c_rsrp[x] != c_rsrp[y]) return c_rsrp[x] > c_rsrp[y]
+            if ((c_rat[x] == "NR") != (c_rat[y] == "NR")) return c_rat[x] == "NR"
+            if ((c_arfcn[x] + 0) != (c_arfcn[y] + 0)) return (c_arfcn[x] + 0) < (c_arfcn[y] + 0)
+            return (c_pci[x] + 0) < (c_pci[y] + 0)
+        }
         BEGIN {
             # 频段:频点下限:频点上限
-            nr_num = split("1:422000:432000 3:361000:376000 5:173800:178800 8:185000:192000 28:151600:160600 41:499200:537999 78:620000:653333", nr_range, " ")
+            nr_num = split("1:422000:432000 3:361000:376000 5:173800:178800 8:185000:192000 28:151600:160600 41:499200:537999 78:620000:653333 79:693334:733333", nr_range, " ")
             lte_num = split("1:0:599 3:1200:1949 5:2400:2649 8:3450:3799 34:36200:36349 39:38250:38649 40:38650:39649 41:39650:41589", lte_range, " ")
 
             n = split(excl, e, " ")
             for (i = 1; i <= n; i++) {
                 if (e[i] != "") excl_set[e[i] + 0] = 1
             }
+            if (limit + 0 < 1) limit = 1
+            if (limit + 0 > 5) limit = 5
         }
-        $1 == rat {
-            # 5. 频段不在映射表内的小区直接跳过
-            if (arfcn_band($2) == "") next
-            key = $2 ":" $3
-            # 4. 出现次数越多说明越稳定
+        $1 == "NR" || $1 == "LTE" {
+            # 频段不在映射表内的小区直接跳过; 信号明显无效(-157等占位值)也跳过
+            if (arfcn_band($1, $2) == "") next
+            if ($4 != "" && ($4 + 0) < -140) next
+            key = $1 ":" $2 ":" $3
+            # 出现次数越多说明越稳定
             count[key]++
             if ($4 != "" && (best[key] == "" || ($4 + 0) > (best[key] + 0))) best[key] = $4 + 0
         }
         END {
+            m = 0
             for (k in count) {
                 split(k, a, ":")
-                if ((a[2] + 0) in excl_set) continue
-                # 6. 取出现次数最多的, 并列时取RSRP最强的
-                if (pick == "" || count[k] > count[pick] || (count[k] == count[pick] && (best[k] + 0) > (best[pick] + 0))) pick = k
+                if ((a[3] + 0) in excl_set) continue
+                m++
+                c_rat[m] = a[1]
+                c_arfcn[m] = a[2]
+                c_pci[m] = a[3]
+                c_band[m] = arfcn_band(a[1], a[2])
+                c_count[m] = count[k]
+                c_rsrp[m] = (best[k] == "" ? -999 : best[k] + 0)
             }
-            if (pick != "") {
-                split(pick, a, ":")
-                printf "%s\t%s\t%s\t%s\t%s\n", a[1], a[2], arfcn_band(a[1]), count[pick], best[pick] + 0
+            # 简单选择排序, 输出前 limit 个
+            for (i = 1; i <= m && i <= limit; i++) {
+                bi = i
+                for (j = i + 1; j <= m; j++) {
+                    if (better(j, bi)) bi = j
+                }
+                if (bi != i) {
+                    t = c_rat[i]; c_rat[i] = c_rat[bi]; c_rat[bi] = t
+                    t = c_arfcn[i]; c_arfcn[i] = c_arfcn[bi]; c_arfcn[bi] = t
+                    t = c_pci[i]; c_pci[i] = c_pci[bi]; c_pci[bi] = t
+                    t = c_band[i]; c_band[i] = c_band[bi]; c_band[bi] = t
+                    t = c_count[i]; c_count[i] = c_count[bi]; c_count[bi] = t
+                    t = c_rsrp[i]; c_rsrp[i] = c_rsrp[bi]; c_rsrp[bi] = t
+                }
+                printf "%s\t%s\t%s\t%s\t%s\t%s\n", c_rat[i], c_arfcn[i], c_pci[i], c_band[i], c_count[i], c_rsrp[i]
             }
         }' "${stat_file}"
 }
@@ -396,60 +439,61 @@ function atcmd_pci_auto_select_finish
         exclude="${exclude} ${item}"
     done
 
-    # 4/6. 统计所有小区在所有探测轮次中出现的次数, 并选出最稳定的小区
+    # 优选小区数量(1-5, 默认2), 表示按排序从探测结果中取前 N 个小区
+    local limit=$(uci -q get sim.$ifname.pciAutoSelectCount)
+    case "${limit}" in ''|*[!0-9]*) limit=2 ;; esac
+    limit=$((limit + 0))
+    [ "${limit}" -lt 1 ] && limit=1
+    [ "${limit}" -gt 5 ] && limit=5
+
+    # 统计所有小区在所有探测轮次中出现的次数, 并选出前 N 个最稳定的小区
     local stat_file="${select_file}.stat"
     jq -r '.pci_data[] | (.nr_pci[]? | ["NR", .arfcn, .pci, .rsrp] | @tsv), (.lte_pci[]? | ["LTE", .arfcn, .pci, .rsrp] | @tsv)' \
         "${select_file}" > "${stat_file}"
 
-    local nr_pick=$(atcmd_pci_auto_select_pick "NR" "${exclude}" "${stat_file}")
-    local lte_pick=$(atcmd_pci_auto_select_pick "LTE" "${exclude}" "${stat_file}")
+    local pick_file="${select_file}.pick"
+    atcmd_pci_auto_select_pick "${exclude}" "${stat_file}" "${limit}" > "${pick_file}"
     rm -f "${stat_file}"
 
-    # 7. 输出日志
-    _log "pci_auto_select: probe done, rounds:${round_num} exclude:${exclude} nr:${nr_pick:-none} lte:${lte_pick:-none}"
+    # 拼装选优结果: RAT/频点/PCI/频段/子载波间隔/RSRP/出现次数
+    local cells_json=$(jq -R -s -c '
+        split("\n")
+        | map(select(length > 0) | split("\t"))
+        | map({
+            rat: .[0],
+            arfcn: .[1],
+            pci: .[2],
+            band: .[3],
+            scs: (if .[0] == "NR" then (if (.[3] == "41" or .[3] == "78" or .[3] == "79") then "1" else "0" end) else null end),
+            count: (.[4] | tonumber),
+            rsrp: (.[5] | tonumber)
+          })
+        | map(if .rat == "LTE" then del(.scs) else . end)
+    ' "${pick_file}")
+    rm -f "${pick_file}"
 
-    # 拼装选优结果: 频点/PCI/频段/子载波间隔/RSRP/出现次数
-    local arfcn pci band scs count rsrp
-    local nr_json="null"
-    local lte_json="null"
-    if [ -n "${nr_pick}" ]; then
-        arfcn=$(echo "${nr_pick}" | cut -f1)
-        pci=$(echo "${nr_pick}" | cut -f2)
-        band=$(echo "${nr_pick}" | cut -f3)
-        count=$(echo "${nr_pick}" | cut -f4)
-        rsrp=$(echo "${nr_pick}" | cut -f5)
-        # 子载波间隔: 2400MHz以上(NR-ARFCN>=499200)为30KHz, 其余为15KHz
-        if [ "${arfcn}" -ge 499200 ]; then scs=1; else scs=0; fi
-        nr_json=$(jq -n -c --arg arfcn "${arfcn}" --arg pci "${pci}" --arg band "${band}" --arg scs "${scs}" --arg rsrp "${rsrp}" --argjson count "${count}" \
-            '{arfcn:$arfcn, pci:$pci, band:$band, scs:$scs, rsrp:$rsrp, count:$count}')
-    fi
-    if [ -n "${lte_pick}" ]; then
-        arfcn=$(echo "${lte_pick}" | cut -f1)
-        pci=$(echo "${lte_pick}" | cut -f2)
-        band=$(echo "${lte_pick}" | cut -f3)
-        count=$(echo "${lte_pick}" | cut -f4)
-        rsrp=$(echo "${lte_pick}" | cut -f5)
-        lte_json=$(jq -n -c --arg arfcn "${arfcn}" --arg pci "${pci}" --arg band "${band}" --arg rsrp "${rsrp}" --argjson count "${count}" \
-            '{arfcn:$arfcn, pci:$pci, band:$band, rsrp:$rsrp, count:$count}')
-    fi
+    # 兼容旧字段: nr/lte 分别保留选优结果中首个对应制式小区
+    local nr_json=$(printf '%s' "${cells_json}" | jq -c '[.[] | select(.rat == "NR")][0] // null')
+    local lte_json=$(printf '%s' "${cells_json}" | jq -c '[.[] | select(.rat == "LTE")][0] // null')
 
-    local reason=$(jq -n -r --argjson rounds "${round_num}" --argjson nr "${nr_json}" --argjson lte "${lte_json}" '
-        if $nr == null and $lte == null then
+    # 输出日志
+    _log "pci_auto_select: probe done, rounds:${round_num} limit:${limit} exclude:${exclude} cells:${cells_json}"
+
+    local reason=$(jq -n -r --argjson rounds "${round_num}" --argjson limit "${limit}" --argjson cells "${cells_json}" '
+        if ($cells | length) == 0 then
             "共探测\($rounds)轮, 无可锁定小区(小区均被排除或频段不在支持列表)"
         else
-            "共探测\($rounds)轮, 最稳定小区: " +
-            ([(if $nr == null then empty else "NR \($nr.pci)(\($nr.arfcn)/n\($nr.band)) \($nr.count)次" end),
-              (if $lte == null then empty else "LTE \($lte.pci)(\($lte.arfcn)/b\($lte.band)) \($lte.count)次" end)] | join(", "))
+            "共探测\($rounds)轮, 优选前\($limit)个小区"
         end')
 
     # 更新探测文件中的stop_timestamp与选优结果
-    jq --argjson stop "${now}" --argjson nr "${nr_json}" --argjson lte "${lte_json}" --arg reason "${reason}" \
-        '.stop_timestamp = $stop | .result = {timestamp:$stop, nr:$nr, lte:$lte, reason:$reason}' \
+    jq --argjson stop "${now}" --argjson limit "${limit}" --argjson cells "${cells_json}" --argjson nr "${nr_json}" --argjson lte "${lte_json}" --arg reason "${reason}" \
+        '.stop_timestamp = $stop | .result = {timestamp:$stop, limit:$limit, cells:$cells, nr:$nr, lte:$lte, reason:$reason}' \
         "${select_file}" > "${select_file}.tmp" && mv "${select_file}.tmp" "${select_file}"
 
     atcmd_pci_auto_select_fold "${select_file}"
 
-    [ "${nr_json}" = "null" ] && [ "${lte_json}" = "null" ] && {
+    [ "${cells_json}" = "[]" ] && {
         _log "pci_auto_select: no cell to lock, skip redial"
         return 0
     }
@@ -833,7 +877,7 @@ function update_state
     fi
 
     # 优选小区策略
-    # atcmd_pci_auto_select $1
+    atcmd_pci_auto_select $1
 
     # 查询锁频/锁小区状态
     atcmd_get_lte_lock $1

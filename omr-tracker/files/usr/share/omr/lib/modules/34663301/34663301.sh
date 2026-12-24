@@ -1126,7 +1126,8 @@ function atcmd_lte_band_lock()
 # 探测结果仅本次运行有效, 保存在tmpfs中, 不写入UCI配置文件
 function atcmd_auto_pci_select_file()
 {
-    echo "/tmp/tracker-sim/${ifname}/autoPciSelect"
+    # 放在 /tmp/tracker-sim/<ifname> 目录外, 避免 ifdown 清理临时目录时把探测结果删掉
+    echo "/tmp/tracker-sim/${ifname}.autoPciSelect"
 }
 
 # 读取优选小区探测结果
@@ -1145,14 +1146,28 @@ function atcmd_get_auto_pci_result()
     local select_file=$(atcmd_auto_pci_select_file)
     [ -f "${select_file}" ] || return 0
 
-    AUTO_NR_PCID=$(jq -r '.result.nr.pci // empty' "${select_file}" 2>/dev/null)
-    AUTO_NR_BAND=$(jq -r '.result.nr.band // empty' "${select_file}" 2>/dev/null)
-    AUTO_NR_FREQ=$(jq -r '.result.nr.arfcn // empty' "${select_file}" 2>/dev/null)
-    AUTO_NR_SCS=$(jq -r '.result.nr.scs // empty' "${select_file}" 2>/dev/null)
+    # 新版结果: result.cells 为按稳定性排序后截取的前 N 个小区
+    # 按制式拆分成为 atcmd_nr_pci_lock / atcmd_lte_pci_lock 需要的空格分隔列表
+    local cells=$(jq -c '.result.cells // empty' "${select_file}" 2>/dev/null)
+    if [ -n "${cells}" ] && [ "${cells}" != "[]" ] && [ "${cells}" != "null" ]; then
+        AUTO_NR_PCID=$(printf '%s' "${cells}" | jq -r '[.[] | select(.rat == "NR") | .pci // empty] | join(" ")')
+        AUTO_NR_BAND=$(printf '%s' "${cells}" | jq -r '[.[] | select(.rat == "NR") | .band // empty] | join(" ")')
+        AUTO_NR_FREQ=$(printf '%s' "${cells}" | jq -r '[.[] | select(.rat == "NR") | .arfcn // empty] | join(" ")')
+        AUTO_NR_SCS=$(printf '%s' "${cells}" | jq -r '[.[] | select(.rat == "NR") | .scs // empty] | join(" ")')
+        AUTO_LTE_PCID=$(printf '%s' "${cells}" | jq -r '[.[] | select(.rat == "LTE") | .pci // empty] | join(" ")')
+        AUTO_LTE_BAND=$(printf '%s' "${cells}" | jq -r '[.[] | select(.rat == "LTE") | .band // empty] | join(" ")')
+        AUTO_LTE_FREQ=$(printf '%s' "${cells}" | jq -r '[.[] | select(.rat == "LTE") | .arfcn // empty] | join(" ")')
+    else
+        # 兼容旧版结果文件: result.nr / result.lte 单个对象
+        AUTO_NR_PCID=$(jq -r '.result.nr.pci // empty' "${select_file}" 2>/dev/null)
+        AUTO_NR_BAND=$(jq -r '.result.nr.band // empty' "${select_file}" 2>/dev/null)
+        AUTO_NR_FREQ=$(jq -r '.result.nr.arfcn // empty' "${select_file}" 2>/dev/null)
+        AUTO_NR_SCS=$(jq -r '.result.nr.scs // empty' "${select_file}" 2>/dev/null)
 
-    AUTO_LTE_PCID=$(jq -r '.result.lte.pci // empty' "${select_file}" 2>/dev/null)
-    AUTO_LTE_BAND=$(jq -r '.result.lte.band // empty' "${select_file}" 2>/dev/null)
-    AUTO_LTE_FREQ=$(jq -r '.result.lte.arfcn // empty' "${select_file}" 2>/dev/null)
+        AUTO_LTE_PCID=$(jq -r '.result.lte.pci // empty' "${select_file}" 2>/dev/null)
+        AUTO_LTE_BAND=$(jq -r '.result.lte.band // empty' "${select_file}" 2>/dev/null)
+        AUTO_LTE_FREQ=$(jq -r '.result.lte.arfcn // empty' "${select_file}" 2>/dev/null)
+    fi
 
     return 0
 }
@@ -2157,6 +2172,57 @@ function atcmd_init
     return 0
 }
 
+# 应用 NR/LTE 锁频与锁小区配置: 自动优选结果优先于频段锁和手动 PCI 锁
+function atcmd_apply_lock_config()
+{
+    local tty="$1"
+
+    # 优选小区: 探测完成后自动选出的小区, 优先于UCI中的手动锁小区配置
+    atcmd_get_auto_pci_result
+
+    # 锁5G频段, 支持空格/逗号分隔的多个频段(前缀 n/N 由 atcmd_nr_band_lock 统一处理)
+    local nrBandLock=$(uci -q get sim.$ifname.nrBandLock)
+    # 锁5G PCI小区
+    local nrPciLockEnable=$(uci -q get sim.$ifname.nrPciLockEnable)
+    local nrPciPcid=$(uci -q get sim.$ifname.nrPciPcid)
+    local nrPciBand=$(uci -q get sim.$ifname.nrPciBand)
+    local nrPciFreq=$(uci -q get sim.$ifname.nrPciFreq)
+    local nrPciScs=$(uci -q get sim.$ifname.nrPciScs)
+    local nrPciForbidFlag=$(uci -q get sim.$ifname.nrPciForbidFlag)
+
+    if [ -n "${AUTO_NR_PCID}" ]; then
+        # 优选结果: 锁定自动选出的小区, 禁止切换与重选
+        atcmd_nr_pci_lock "${tty}" 1 "${AUTO_NR_BAND}" "${AUTO_NR_FREQ}" "${AUTO_NR_SCS}" "${AUTO_NR_PCID}"
+    elif [ -n "$nrBandLock" ] && [ "$nrBandLock" != "unlocked" ]; then
+        atcmd_nr_band_lock "${tty}" "$nrBandLock"
+    elif [ -n "$nrPciLockEnable" ] && [ "$nrPciLockEnable" = "locked" ]; then
+        atcmd_nr_pci_lock "${tty}" "$nrPciForbidFlag" "$nrPciBand" "$nrPciFreq" "$nrPciScs" "$nrPciPcid"
+    else
+        atcmd_nr_unlock "${tty}"
+    fi
+
+    # 锁LTE频段, 支持空格/逗号分隔的多个频段(前缀 b/B/n/N 由 atcmd_lte_band_lock 统一处理)
+    local lteBandLock=$(uci -q get sim.$ifname.lteBandLock)
+    # 锁LTE PCI小区
+    local ltePciLockEnable=$(uci -q get sim.$ifname.ltePciLockEnable)
+    local ltePciForbidFlag=$(uci -q get sim.$ifname.ltePciForbidFlag)
+    [ -z "$ltePciForbidFlag" ] && ltePciForbidFlag=0
+
+    if [ -n "${AUTO_LTE_PCID}" ]; then
+        # 优选结果: 锁定自动选出的小区, 禁止切换与重选
+        atcmd_lte_pci_lock "${tty}" 1 "${AUTO_LTE_BAND}" "${AUTO_LTE_FREQ}" "${AUTO_LTE_PCID}"
+    elif [ -n "$lteBandLock" ] && [ "$lteBandLock" != "unlocked" ]; then
+        atcmd_lte_band_lock "${tty}" "$lteBandLock"
+    elif [ -n "$ltePciLockEnable" ] && [ "$ltePciLockEnable" = "locked" ]; then
+        local ltePciPcid=$(uci -q get sim.$ifname.ltePciPcid)
+        local ltePciBand=$(uci -q get sim.$ifname.ltePciBand)
+        local ltePciFreq=$(uci -q get sim.$ifname.ltePciFreq)
+        atcmd_lte_pci_lock "${tty}" "$ltePciForbidFlag" "$ltePciBand" "$ltePciFreq" "$ltePciPcid"
+    else
+        atcmd_lte_unlock "${tty}"
+    fi
+}
+
 # 拨号
 function dial
 {
@@ -2182,50 +2248,8 @@ function dial
     local passwd=$(uci -q get sim.$ifname.passwd)
     atcmd_set_auth $1 $auth $user $passwd
 
-    # 优选小区: 探测完成后自动选出的小区, 优先于UCI中的手动锁小区配置
-    atcmd_get_auto_pci_result
-
-    # 锁5G频段, 支持空格/逗号分隔的多个频段(前缀 n/N 由 atcmd_nr_band_lock 统一处理)
-    local nrBandLock=$(uci -q get sim.$ifname.nrBandLock)
-    # 锁5G PCI小区
-    local nrPciLockEnable=$(uci -q get sim.$ifname.nrPciLockEnable)
-    local nrPciPcid=$(uci -q get sim.$ifname.nrPciPcid)
-    local nrPciBand=$(uci -q get sim.$ifname.nrPciBand)
-    local nrPciFreq=$(uci -q get sim.$ifname.nrPciFreq)
-    local nrPciScs=$(uci -q get sim.$ifname.nrPciScs)
-    local nrPciForbidFlag=$(uci -q get sim.$ifname.nrPciForbidFlag)
-
-    if [ -n "${AUTO_NR_PCID}" ]; then
-        # 优选结果: 锁定自动选出的小区, 禁止切换与重选
-        atcmd_nr_pci_lock $1 1 "${AUTO_NR_BAND}" "${AUTO_NR_FREQ}" "${AUTO_NR_SCS}" "${AUTO_NR_PCID}"
-    elif [ -n "$nrBandLock" ] && [ "$nrBandLock" != "unlocked" ]; then
-        atcmd_nr_band_lock $1 "$nrBandLock"
-    elif [ -n "$nrPciLockEnable" ] && [ "$nrPciLockEnable" = "locked" ]; then
-        atcmd_nr_pci_lock $1 "$nrPciForbidFlag" "$nrPciBand" "$nrPciFreq" "$nrPciScs" "$nrPciPcid"
-    else
-        atcmd_nr_unlock $1
-    fi
-
-    # 锁LTE频段, 支持空格/逗号分隔的多个频段(前缀 b/B/n/N 由 atcmd_lte_band_lock 统一处理)
-    local lteBandLock=$(uci -q get sim.$ifname.lteBandLock)
-    # 锁LTE PCI小区
-    local ltePciLockEnable=$(uci -q get sim.$ifname.ltePciLockEnable)
-    local ltePciForbidFlag=$(uci -q get sim.$ifname.ltePciForbidFlag)
-    [ -z "$ltePciForbidFlag" ] && ltePciForbidFlag=0
-
-    if [ -n "${AUTO_LTE_PCID}" ]; then
-        # 优选结果: 锁定自动选出的小区, 禁止切换与重选
-        atcmd_lte_pci_lock $1 1 "${AUTO_LTE_BAND}" "${AUTO_LTE_FREQ}" "${AUTO_LTE_PCID}"
-    elif [ -n "$lteBandLock" ] && [ "$lteBandLock" != "unlocked" ]; then
-        atcmd_lte_band_lock $1 "$lteBandLock"
-    elif [ -n "$ltePciLockEnable" ] && [ "$ltePciLockEnable" = "locked" ]; then
-        local ltePciPcid=$(uci -q get sim.$ifname.ltePciPcid)
-        local ltePciBand=$(uci -q get sim.$ifname.ltePciBand)
-        local ltePciFreq=$(uci -q get sim.$ifname.ltePciFreq)
-        atcmd_lte_pci_lock $1 "$ltePciForbidFlag" "$ltePciBand" "$ltePciFreq" "$ltePciPcid"
-    else
-        atcmd_lte_unlock $1
-    fi
+    # 应用 NR/LTE 锁频与锁小区配置(自动优选结果优先)
+    atcmd_apply_lock_config "$1"
 
     # 切换一次飞行模式
     atcmd_set_airplane_on $1
@@ -2413,43 +2437,10 @@ function atcmd_e5_autodial()
         return 1
     fi
 
-    # 4. 锁5G频段, 支持空格/逗号分隔的多个频段(前缀 n/N 由 atcmd_nr_band_lock 统一处理)
-    local nrBandLock=$(uci -q get sim.${ifname}.nrBandLock)
-    # 锁5G PCI小区
-    local nrPciLockEnable=$(uci -q get sim.${ifname}.nrPciLockEnable)
-    local nrPciPcid=$(uci -q get sim.${ifname}.nrPciPcid)
-    local nrPciBand=$(uci -q get sim.${ifname}.nrPciBand)
-    local nrPciFreq=$(uci -q get sim.${ifname}.nrPciFreq)
-    local nrPciScs=$(uci -q get sim.${ifname}.nrPciScs)
-    local nrPciForbidFlag=$(uci -q get sim.${ifname}.nrPciForbidFlag)
+    # 4. 应用 NR/LTE 锁频与锁小区配置(自动优选结果优先)
+    atcmd_apply_lock_config "${tty}"
 
-    if [ -n "$nrBandLock" ] && [ "$nrBandLock" != "unlocked" ]; then
-        atcmd_nr_band_lock "${tty}" "$nrBandLock"
-    elif [ -n "$nrPciLockEnable" ] && [ "$nrPciLockEnable" = "locked" ]; then
-        atcmd_nr_pci_lock "${tty}" "$nrPciForbidFlag" "$nrPciBand" "$nrPciFreq" "$nrPciScs" "$nrPciPcid"
-    else
-        atcmd_nr_unlock "${tty}"
-    fi
-
-    # 5. 锁LTE频段, 支持空格/逗号分隔的多个频段(前缀 b/B/n/N 由 atcmd_lte_band_lock 统一处理)
-    local lteBandLock=$(uci -q get sim.${ifname}.lteBandLock)
-    # 锁LTE PCI小区
-    local ltePciLockEnable=$(uci -q get sim.${ifname}.ltePciLockEnable)
-    local ltePciForbidFlag=$(uci -q get sim.${ifname}.ltePciForbidFlag)
-    [ -z "$ltePciForbidFlag" ] && ltePciForbidFlag=0
-
-    if [ -n "$lteBandLock" ] && [ "$lteBandLock" != "unlocked" ]; then
-        atcmd_lte_band_lock "${tty}" "$lteBandLock"
-    elif [ -n "$ltePciLockEnable" ] && [ "$ltePciLockEnable" = "locked" ]; then
-        local ltePciPcid=$(uci -q get sim.${ifname}.ltePciPcid)
-        local ltePciBand=$(uci -q get sim.${ifname}.ltePciBand)
-        local ltePciFreq=$(uci -q get sim.${ifname}.ltePciFreq)
-        atcmd_lte_pci_lock "${tty}" "$ltePciForbidFlag" "$ltePciBand" "$ltePciFreq" "$ltePciPcid"
-    else
-        atcmd_lte_unlock "${tty}"
-    fi
-
-    # 6. 切换一次飞行模式, 使锁频/锁小区配置生效
+    # 5. 切换一次飞行模式, 使锁频/锁小区配置生效
     atcmd_set_airplane_on "${tty}"
     sleep 3
     atcmd_set_airplane_off "${tty}"
