@@ -2172,16 +2172,124 @@ function atcmd_init
     return 0
 }
 
-# 应用 NR/LTE 锁频与锁小区配置: 自动优选结果优先于频段锁和手动 PCI 锁
+# 锁频/锁小区配置应用结果文件路径(供 oui 后端 RPC 立即读取并返回给前端)
+function atcmd_lock_apply_file()
+{
+    echo "/tmp/tracker-sim/${ifname}.lockApply.json"
+}
+
+# 写入锁频/锁小区配置应用结果
+# 参数: <ok:true|false> <error> <detail> <rat:nr|lte|both> <nr_json> <lte_json>
+function atcmd_lock_apply_write()
+{
+    local ok="$1" error="$2" detail="$3" rat="$4" nr_json="$5" lte_json="$6"
+    local file=$(atcmd_lock_apply_file)
+    mkdir -p "$(dirname "${file}")" 2>/dev/null
+    [ -z "${nr_json}" ] && nr_json="null"
+    [ -z "${lte_json}" ] && lte_json="null"
+    jq -nc \
+        --argjson timestamp "$(date +%s)" \
+        --argjson ok "${ok}" \
+        --arg error "${error}" \
+        --arg detail "${detail}" \
+        --arg rat "${rat}" \
+        --argjson nr "${nr_json}" \
+        --argjson lte "${lte_json}" \
+        '{timestamp:$timestamp, ok:$ok, error:$error, detail:$detail, rat:$rat, nr:$nr, lte:$lte}' \
+        > "${file}.tmp" 2>/dev/null && mv -f "${file}.tmp" "${file}"
+}
+
+function atcmd_lock_apply_fail()
+{
+    local error="$1" detail="$2" rat="$3"
+    atcmd_lock_apply_write "false" "${error}" "${detail}" "${rat}" "null" "null"
+}
+
+# 生成与 tracker-sim 回读 AT 后一致的锁状态快照 JSON
+function atcmd_lock_snapshot_json()
+{
+    local op="$1" forbid="$2" bands="$3" arfcn="$4" scs="$5" pci="$6"
+    jq -nc \
+        --arg op "${op}" \
+        --arg forbid "${forbid}" \
+        --arg bands "${bands}" \
+        --arg arfcn "${arfcn}" \
+        --arg scs "${scs}" \
+        --arg pci "${pci}" \
+        '{operatetype:$op, forbid_flag:$forbid, num:($bands|split(" ")|map(select(length>0))|length|tostring), band:($bands|split(" ")|map(select(length>0))), arfcn:($arfcn|split(" ")|map(select(length>0))), scstype:($scs|split(" ")|map(select(length>0))), pci:($pci|split(" ")|map(select(length>0)))}'
+}
+
+function atcmd_nr_band_normalize()
+{
+    local raw="$1" bands="" b=""
+    for b in ${raw//,/ }; do
+        b=${b#n}
+        b=${b#N}
+        [ -z "${b}" ] && continue
+        bands="${bands}${bands:+ }${b}"
+    done
+    printf '%s' "${bands}"
+}
+
+function atcmd_lte_band_normalize()
+{
+    local raw="$1" bands="" b=""
+    for b in ${raw//,/ }; do
+        b=${b#b}
+        b=${b#B}
+        b=${b#n}
+        b=${b#N}
+        [ -z "${b}" ] && continue
+        bands="${bands}${bands:+ }${b}"
+    done
+    printf '%s' "${bands}"
+}
+
+# 应用 NR/LTE 锁频与锁小区配置
+# 频段锁与 PCI 锁互斥: 设置了锁频段时忽略并解锁所有PCI; 未设置频段锁时才应用自动优选或手动锁小区
 function atcmd_apply_lock_config()
 {
     local tty="$1"
 
-    # 优选小区: 探测完成后自动选出的小区, 优先于UCI中的手动锁小区配置
-    atcmd_get_auto_pci_result
+    if [ -z "${tty}" ] || [ ! -e "${tty}" ]; then
+        _log "lock apply: modem not found, tty:${tty}"
+        atcmd_lock_apply_fail "模组不存在" "tty not found: ${tty}" "both"
+        return 1
+    fi
 
-    # 锁5G频段, 支持空格/逗号分隔的多个频段(前缀 n/N 由 atcmd_nr_band_lock 统一处理)
+    # 校验SIM卡状态: 未插卡/未就绪时返回明确原因
+    if ! atcmd_get_sim_status_realtime "${tty}"; then
+        _log "lock apply: query sim status failed"
+        atcmd_lock_apply_fail "AT指令执行失败" "AT^SIMSQ? failed" "both"
+        return 1
+    fi
+    if ! echo "${SIM_STATUS}" | grep -qE "SIM Initialized|SIM Ready"; then
+        _log "lock apply: sim not ready: ${SIM_STATUS}"
+        atcmd_lock_apply_fail "无SIM卡" "SIM status: ${SIM_STATUS}" "both"
+        return 1
+    fi
+
+    # 频段锁配置
     local nrBandLock=$(uci -q get sim.$ifname.nrBandLock)
+    local lteBandLock=$(uci -q get sim.$ifname.lteBandLock)
+    local nr_band_active=0 lte_band_active=0 band_lock_active=0
+    if [ -n "${nrBandLock}" ] && [ "${nrBandLock}" != "unlocked" ] && [ "${nrBandLock}" != "none" ]; then
+        nr_band_active=1
+    fi
+    if [ -n "${lteBandLock}" ] && [ "${lteBandLock}" != "unlocked" ] && [ "${lteBandLock}" != "none" ]; then
+        lte_band_active=1
+    fi
+    if [ "${nr_band_active}" = "1" ] || [ "${lte_band_active}" = "1" ]; then
+        band_lock_active=1
+    fi
+
+    # 优选小区: 仅在未设置频段锁时使用探测结果
+    AUTO_NR_PCID="" AUTO_NR_BAND="" AUTO_NR_FREQ="" AUTO_NR_SCS=""
+    AUTO_LTE_PCID="" AUTO_LTE_BAND="" AUTO_LTE_FREQ=""
+    if [ "${band_lock_active}" = "0" ]; then
+        atcmd_get_auto_pci_result
+    fi
+
     # 锁5G PCI小区
     local nrPciLockEnable=$(uci -q get sim.$ifname.nrPciLockEnable)
     local nrPciPcid=$(uci -q get sim.$ifname.nrPciPcid)
@@ -2189,38 +2297,85 @@ function atcmd_apply_lock_config()
     local nrPciFreq=$(uci -q get sim.$ifname.nrPciFreq)
     local nrPciScs=$(uci -q get sim.$ifname.nrPciScs)
     local nrPciForbidFlag=$(uci -q get sim.$ifname.nrPciForbidFlag)
+    [ -z "${nrPciForbidFlag}" ] && nrPciForbidFlag=0
 
-    if [ -n "${AUTO_NR_PCID}" ]; then
-        # 优选结果: 锁定自动选出的小区, 禁止切换与重选
-        atcmd_nr_pci_lock "${tty}" 1 "${AUTO_NR_BAND}" "${AUTO_NR_FREQ}" "${AUTO_NR_SCS}" "${AUTO_NR_PCID}"
-    elif [ -n "$nrBandLock" ] && [ "$nrBandLock" != "unlocked" ]; then
-        atcmd_nr_band_lock "${tty}" "$nrBandLock"
-    elif [ -n "$nrPciLockEnable" ] && [ "$nrPciLockEnable" = "locked" ]; then
-        atcmd_nr_pci_lock "${tty}" "$nrPciForbidFlag" "$nrPciBand" "$nrPciFreq" "$nrPciScs" "$nrPciPcid"
-    else
-        atcmd_nr_unlock "${tty}"
-    fi
-
-    # 锁LTE频段, 支持空格/逗号分隔的多个频段(前缀 b/B/n/N 由 atcmd_lte_band_lock 统一处理)
-    local lteBandLock=$(uci -q get sim.$ifname.lteBandLock)
     # 锁LTE PCI小区
     local ltePciLockEnable=$(uci -q get sim.$ifname.ltePciLockEnable)
+    local ltePciPcid=$(uci -q get sim.$ifname.ltePciPcid)
+    local ltePciBand=$(uci -q get sim.$ifname.ltePciBand)
+    local ltePciFreq=$(uci -q get sim.$ifname.ltePciFreq)
     local ltePciForbidFlag=$(uci -q get sim.$ifname.ltePciForbidFlag)
-    [ -z "$ltePciForbidFlag" ] && ltePciForbidFlag=0
+    [ -z "${ltePciForbidFlag}" ] && ltePciForbidFlag=0
 
-    if [ -n "${AUTO_LTE_PCID}" ]; then
+    local nr_rc=0 lte_rc=0
+    local nr_op="0" nr_fb="0" nr_bands="" nr_arfcn="" nr_scs="" nr_pcid=""
+    local lte_op="0" lte_fb="0" lte_bands="" lte_arfcn="" lte_pcid=""
+
+    if [ "${band_lock_active}" = "1" ]; then
+        if [ "${nr_band_active}" = "1" ]; then
+            nr_op="3"
+            nr_bands=$(atcmd_nr_band_normalize "${nrBandLock}")
+            atcmd_nr_band_lock "${tty}" "${nrBandLock}"
+            nr_rc=$?
+        else
+            atcmd_nr_unlock "${tty}"
+            nr_rc=$?
+        fi
+    elif [ -n "${AUTO_NR_PCID}" ]; then
         # 优选结果: 锁定自动选出的小区, 禁止切换与重选
+        nr_op="2" nr_fb="1" nr_bands="${AUTO_NR_BAND}" nr_arfcn="${AUTO_NR_FREQ}" nr_scs="${AUTO_NR_SCS}" nr_pcid="${AUTO_NR_PCID}"
+        atcmd_nr_pci_lock "${tty}" 1 "${AUTO_NR_BAND}" "${AUTO_NR_FREQ}" "${AUTO_NR_SCS}" "${AUTO_NR_PCID}"
+        nr_rc=$?
+    elif [ -n "${nrPciLockEnable}" ] && [ "${nrPciLockEnable}" = "locked" ]; then
+        nr_op="2" nr_fb="${nrPciForbidFlag}" nr_bands="${nrPciBand}" nr_arfcn="${nrPciFreq}" nr_scs="${nrPciScs}" nr_pcid="${nrPciPcid}"
+        atcmd_nr_pci_lock "${tty}" "${nrPciForbidFlag}" "${nrPciBand}" "${nrPciFreq}" "${nrPciScs}" "${nrPciPcid}"
+        nr_rc=$?
+    else
+        atcmd_nr_unlock "${tty}"
+        nr_rc=$?
+    fi
+
+    if [ "${band_lock_active}" = "1" ]; then
+        if [ "${lte_band_active}" = "1" ]; then
+            lte_op="3"
+            lte_bands=$(atcmd_lte_band_normalize "${lteBandLock}")
+            atcmd_lte_band_lock "${tty}" "${lteBandLock}"
+            lte_rc=$?
+        else
+            atcmd_lte_unlock "${tty}"
+            lte_rc=$?
+        fi
+    elif [ -n "${AUTO_LTE_PCID}" ]; then
+        # 优选结果: 锁定自动选出的小区, 禁止切换与重选
+        lte_op="2" lte_fb="1" lte_bands="${AUTO_LTE_BAND}" lte_arfcn="${AUTO_LTE_FREQ}" lte_pcid="${AUTO_LTE_PCID}"
         atcmd_lte_pci_lock "${tty}" 1 "${AUTO_LTE_BAND}" "${AUTO_LTE_FREQ}" "${AUTO_LTE_PCID}"
-    elif [ -n "$lteBandLock" ] && [ "$lteBandLock" != "unlocked" ]; then
-        atcmd_lte_band_lock "${tty}" "$lteBandLock"
-    elif [ -n "$ltePciLockEnable" ] && [ "$ltePciLockEnable" = "locked" ]; then
-        local ltePciPcid=$(uci -q get sim.$ifname.ltePciPcid)
-        local ltePciBand=$(uci -q get sim.$ifname.ltePciBand)
-        local ltePciFreq=$(uci -q get sim.$ifname.ltePciFreq)
-        atcmd_lte_pci_lock "${tty}" "$ltePciForbidFlag" "$ltePciBand" "$ltePciFreq" "$ltePciPcid"
+        lte_rc=$?
+    elif [ -n "${ltePciLockEnable}" ] && [ "${ltePciLockEnable}" = "locked" ]; then
+        lte_op="2" lte_fb="${ltePciForbidFlag}" lte_bands="${ltePciBand}" lte_arfcn="${ltePciFreq}" lte_pcid="${ltePciPcid}"
+        atcmd_lte_pci_lock "${tty}" "${ltePciForbidFlag}" "${ltePciBand}" "${ltePciFreq}" "${ltePciPcid}"
+        lte_rc=$?
     else
         atcmd_lte_unlock "${tty}"
+        lte_rc=$?
     fi
+
+    if [ "${nr_rc}" != "0" ] || [ "${lte_rc}" != "0" ]; then
+        local fail_rat="both"
+        [ "${nr_rc}" != "0" ] && [ "${lte_rc}" = "0" ] && fail_rat="nr"
+        [ "${nr_rc}" = "0" ] && [ "${lte_rc}" != "0" ] && fail_rat="lte"
+        _log "lock apply failed: nr_rc=${nr_rc} lte_rc=${lte_rc} rat=${fail_rat}"
+        atcmd_lock_apply_fail "AT指令执行失败" "nr_rc=${nr_rc} lte_rc=${lte_rc}" "${fail_rat}"
+        return 1
+    fi
+
+    # 成功: 立即更新运行时锁状态文件, 前端状态卡片无需等待下一轮AT查询
+    local nr_snapshot=$(atcmd_lock_snapshot_json "${nr_op}" "${nr_fb}" "${nr_bands}" "${nr_arfcn}" "${nr_scs}" "${nr_pcid}")
+    local lte_snapshot=$(atcmd_lock_snapshot_json "${lte_op}" "${lte_fb}" "${lte_bands}" "${lte_arfcn}" "" "${lte_pcid}")
+    [ -n "${nr_snapshot}" ] && _save "nrlock_setting" "${nr_snapshot}"
+    [ -n "${lte_snapshot}" ] && _save "ltelock_setting" "${lte_snapshot}"
+    atcmd_lock_apply_write "true" "" "" "both" "${nr_snapshot}" "${lte_snapshot}"
+    _log "lock apply ok: ${nr_snapshot} | ${lte_snapshot}"
+    return 0
 }
 
 # 拨号
@@ -2462,10 +2617,14 @@ function atcmd_dial
     fi
 
     # 检查是否插卡
-    atcmd_get_sim_status_realtime $1
+    if ! atcmd_get_sim_status_realtime $1; then
+        atcmd_lock_apply_fail "AT指令执行失败" "AT^SIMSQ? failed" "both"
+        return 1
+    fi
 
     # 判断SIM_STATUS中是否包含: "SIM Initialized" 或 "SIM Ready"
     if ! echo "${SIM_STATUS}" | grep -qE "SIM Initialized|SIM Ready"; then
+        atcmd_lock_apply_fail "无SIM卡" "SIM status: ${SIM_STATUS}" "both"
         return 1
     fi
 
