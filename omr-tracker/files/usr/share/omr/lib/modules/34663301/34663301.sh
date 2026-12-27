@@ -1342,7 +1342,7 @@ function atcmd_disconnect()
     return 0
 }
 
-# 等待指定 CID 的 PDP 上下文真正激活
+# 等待指定 CID 的 PDP 上下文真正激活(cid=any 表示任意一个上下文激活即可)
 # 模组内部 DHCP 与 PDP 无关: 未插卡/未激活时仍会分配地址, 因此必须以 PDP 状态为准
 function atcmd_wait_pdp_active()
 {
@@ -1357,8 +1357,13 @@ function atcmd_wait_pdp_active()
         # +CGACT: <cid>,<state>  1-已激活
         if at_send cgact "$tty"; then
             cgact_fail=0
-            stat=$(echo "$_AT_RES" | awk -v cid="$cid" -F'[,: ]+' '
-                /\+CGACT:/{for (i = 2; i < NF; i += 2) if ($i == cid) print $(i + 1)}' | head -n 1)
+            if [ "${cid}" = "any" ]; then
+                stat=$(echo "$_AT_RES" | awk -F'[,: ]+' '
+                    /\+CGACT:/{for (i = 2; i < NF; i += 2) if ($(i + 1) == 1) {print 1; exit}}' | head -n 1)
+            else
+                stat=$(echo "$_AT_RES" | awk -v cid="$cid" -F'[,: ]+' '
+                    /\+CGACT:/{for (i = 2; i < NF; i += 2) if ($i == cid) print $(i + 1)}' | head -n 1)
+            fi
             [ "x${stat}" == "x1" ] && return 0
         else
             # 连续失败说明模组不支持该查询: 无法判断PDP状态, 直接放行, 避免空等到超时导致拨号失败
@@ -1373,7 +1378,11 @@ function atcmd_wait_pdp_active()
         sleep 1
     done
 
-    _log "CID ${cid} pdp not active after ${max}s"
+    if [ "${cid}" = "any" ]; then
+        _log "pdp not active after ${max}s"
+    else
+        _log "CID ${cid} pdp not active after ${max}s"
+    fi
     return 1
 }
 
@@ -2257,17 +2266,7 @@ function atcmd_apply_lock_config()
         return 1
     fi
 
-    # 校验SIM卡状态: 未插卡/未就绪时返回明确原因
-    if ! atcmd_get_sim_status_realtime "${tty}"; then
-        _log "lock apply: query sim status failed"
-        atcmd_lock_apply_fail "AT指令执行失败" "AT^SIMSQ? failed" "both"
-        return 1
-    fi
-    if ! echo "${SIM_STATUS}" | grep -qE "SIM Initialized|SIM Ready"; then
-        _log "lock apply: sim not ready: ${SIM_STATUS}"
-        atcmd_lock_apply_fail "无SIM卡" "SIM status: ${SIM_STATUS}" "both"
-        return 1
-    fi
+    # 锁频/解锁属于模组级配置, 未插卡或SIM未就绪时也要下发AT指令
 
     # 频段锁配置
     local nrBandLock=$(uci -q get sim.$ifname.nrBandLock)
@@ -2593,15 +2592,17 @@ function atcmd_e5_autodial()
     fi
 
     # 4. 应用 NR/LTE 锁频与锁小区配置(自动优选结果优先)
-    atcmd_apply_lock_config "${tty}"
+    if ! atcmd_apply_lock_config "${tty}"; then
+        _log "ifname:${ifname} apply lock config failed"
+    fi
 
     # 5. 切换一次飞行模式, 使锁频/锁小区配置生效
     atcmd_set_airplane_on "${tty}"
     sleep 3
     atcmd_set_airplane_off "${tty}"
 
-    # 7. 等待 PDP 激活
-    atcmd_wait_pdp_active 1 "${tty}" || return 1
+    # 7. 等待 PDP 激活(E5 自动拨号激活的 CID 不固定, 任意上下文激活即可)
+    atcmd_wait_pdp_active any "${tty}" || return 1
 
     return 0
 }
@@ -2618,13 +2619,17 @@ function atcmd_dial
 
     # 检查是否插卡
     if ! atcmd_get_sim_status_realtime $1; then
-        atcmd_lock_apply_fail "AT指令执行失败" "AT^SIMSQ? failed" "both"
+        # SIM状态查询失败时也应用锁频/解锁配置, 保证模组锁状态与配置同步
+        atcmd_apply_lock_config "$1"
+        _log "ifname:${ifname} query sim status failed"
         return 1
     fi
 
     # 判断SIM_STATUS中是否包含: "SIM Initialized" 或 "SIM Ready"
     if ! echo "${SIM_STATUS}" | grep -qE "SIM Initialized|SIM Ready"; then
-        atcmd_lock_apply_fail "无SIM卡" "SIM status: ${SIM_STATUS}" "both"
+        # 未插卡/未就绪时仍执行锁频/解锁AT指令, 仅跳过拨号
+        atcmd_apply_lock_config "$1"
+        _log "ifname:${ifname} sim not ready: ${SIM_STATUS}"
         return 1
     fi
 
