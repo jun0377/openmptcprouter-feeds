@@ -107,6 +107,28 @@ mwan3_balance_add_rule() {
 	uci -q set "mwan3.${MWAN3_BALANCE_RULE_V4}.family=ipv4"
 }
 
+# 同步参与负载均衡接口的 network 策略路由表到 mwan3.globals.rt_table_lookup。
+# mwan3 只从 main 表和 rt_table_lookup 列出的路由表复制路由；项目 WAN 接口使用
+# defaultroute=0，默认路由位于 network.<iface>.ip4table（101~105）。若缺少该映射，
+# mwan3 接口路由表会没有默认路由，导致本机 DNS 等出站流量被策略路由判定不可达。
+mwan3_balance_set_rt_table_lookup() {
+	local iface table seen=" "
+
+	uci -q delete mwan3.globals.rt_table_lookup
+
+	for iface in $(mwan3_balance_effective_ifaces); do
+		table="$(uci -q get "network.${iface}.ip4table")"
+		case "$table" in
+			''|*[!0-9]*) continue ;;
+		esac
+		case "$seen" in
+			*" ${table} "*) continue ;;
+		esac
+		seen="${seen}${table} "
+		uci -q add_list "mwan3.globals.rt_table_lookup=${table}"
+	done
+}
+
 # 输出参与负载均衡的 接口:权重 列表：
 # 优先使用 global.balance 中显式配置的权重(0 表示排除)，未配置的 sim*/wan* 接口使用默认权重，
 # 保证当前可用链路(如 wan1)无需额外配置也能参与负载均衡。
@@ -186,6 +208,9 @@ mwan3_balance_generate_config() {
 		mwan3_balance_log "no valid balance members found"
 		return 1
 	}
+
+	# 同步接口策略路由表，确保 mwan3 能复制各 WAN 表的默认路由
+	mwan3_balance_set_rt_table_lookup
 
 	# 生成统一的 balanced policy，并把所有有效 member 挂到该策略下
 	mwan3_balance_add_policy "$members"
