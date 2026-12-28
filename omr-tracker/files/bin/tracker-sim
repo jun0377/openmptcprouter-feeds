@@ -151,8 +151,31 @@ function clear_sim_state
     local dir="/tmp/tracker-sim/${ifname}"
     [ -d "$dir" ] || return 0
     rm -f "$dir/plmn" "$dir/iccid" "$dir/imsi" "$dir/freq" \
-          "$dir/monsc" "$dir/monnc" "$dir/IPv4" "$dir/IPv6"
+          "$dir/monsc" "$dir/monnc" "$dir/IPv4" "$dir/IPv6" "$dir/sms_sync_iccid"
     sim_db_clear "$ifname"
+}
+
+# 每次识别到 SIM 卡后, 先将 SIM 卡中的短信归档到 /opt/sim/<ifname>/sms.json 并清空 SIM 卡存储
+function sync_sim_sms_after_recognize()
+{
+    local script="/usr/share/oui/rpc/sms-sync.py"
+    [ -f "$script" ] || return 0
+    [ -n "$ifname" ] && [ -n "$ttyUSB" ] || return 0
+    echo "${SIM_STATUS}" | grep -q "PBM and SMS access" || return 0
+    [ -n "${SIM_ICCID}" ] || return 0
+
+    local dir="/tmp/tracker-sim/${ifname}"
+    local mark="${dir}/sms_sync_iccid"
+    local last=""
+    [ -f "${mark}" ] && last=$(cat "${mark}" 2>/dev/null)
+    [ "${SIM_ICCID}" = "${last}" ] && return 0
+
+    mkdir -p "${dir}" 2>/dev/null
+    echo "${SIM_ICCID}" > "${mark}"
+    echo "$(date +%s)" > "${dir}/sms_sync_ts"
+    _log "SIM recognized (iccid:${SIM_ICCID}), sync sms first"
+    timeout 20 flock -x "/tmp/oui-sms-worker-${ifname}.lock" python3 "$script" "$ifname" "$ttyUSB" >/dev/null 2>&1
+    return 0
 }
 
 # 检查拨号
@@ -166,11 +189,15 @@ function check_dial
         _log "SIM not ready! status: ${SIM_STATUS}"
         # 明确为卡不在位/被移除时, 清除SIM相关残留状态文件
         echo "${SIM_STATUS}" | grep -qE "not Inserted|SIM removed" && clear_sim_state
+        rm -f "/tmp/tracker-sim/${ifname}/sms_sync_iccid" 2>/dev/null
         return 1
     fi
 
     # 获取iccid
     atcmd_get_iccid $1
+
+    # 每次识别到 SIM 卡后, 先归档并清空 SIM 卡短信, 避免卡内存储耗尽
+    sync_sim_sms_after_recognize
 
     # 获取imsi
     atcmd_get_imsi $1

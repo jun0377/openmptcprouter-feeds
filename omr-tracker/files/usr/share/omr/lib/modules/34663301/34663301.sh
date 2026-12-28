@@ -413,7 +413,8 @@ function _exec_at
     _log "${ATCMD}"
     # logger -t "NCM" "ifname:${ifname} ${ATCMD} ${ttyUSB}"
 
-    _AT_RES=$(sms_tool -D -d "$ttyUSB" at "$ATCMD" 2>/dev/null | tr -d '\r')
+    # 与 OUI 短信查询共用串口锁，避免并发 AT 指令交错破坏响应
+    _AT_RES=$(flock -x "/tmp/oui-at-$(basename "$ttyUSB").lock" sms_tool -D -d "$ttyUSB" at "$ATCMD" 2>/dev/null | tr -d '\r')
 
     at_log "${ttyUSB}" "${ATCMD}" "${_AT_RES}"
 
@@ -1920,6 +1921,11 @@ function atcmd_HCSQ()
 
     _save "hcsq" "${SIM_HCSQ}"
 
+    # 每收到一次有效 HCSQ 采样点立即记录，时间戳按实际到达时间写入
+    if [ -n "${ifname}" ] && [ -f /usr/share/oui/rpc/signal-history.py ]; then
+        python3 /usr/share/oui/rpc/signal-history.py record "${ifname}" >/dev/null 2>&1 &
+    fi
+
     return 0
 }
 
@@ -2670,3 +2676,13 @@ function atcmd_dial
 
 # 加载AT指令目录到内存(进程内仅解析一次)
 _at_catalog_load || :
+
+# 每 15 秒后台执行一次短信归档：保存到 /opt/sim/<ifname>，满 50 条后清理最旧记录，并清空 SIM 卡短信存储
+if [ -n "$ifname" ] && [ -n "$ttyUSB" ] && [ -f /usr/share/oui/rpc/sms-sync.py ]; then
+    _sms_last_sync=$(cat "/tmp/tracker-sim/${ifname}/sms_sync_ts" 2>/dev/null || echo 0)
+    _sms_now=$(date +%s)
+    if [ $((_sms_now - _sms_last_sync)) -ge 15 ]; then
+        echo "$_sms_now" > "/tmp/tracker-sim/${ifname}/sms_sync_ts"
+        flock -n "/tmp/oui-sms-worker-${ifname}.lock" python3 /usr/share/oui/rpc/sms-sync.py "$ifname" "$ttyUSB" >/dev/null 2>&1 &
+    fi
+fi
