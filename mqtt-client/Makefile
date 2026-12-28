@@ -78,7 +78,7 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/relayNet_set $(1)/usr/lib/mqtt-client/actions.d/relayNet_set
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/portmap_set $(1)/usr/lib/mqtt-client/actions.d/portmap_set
 	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/firmware_upgrade $(1)/usr/lib/mqtt-client/actions.d/firmware_upgrade
-	# 示例模板以 0644 安装, 默认不执行; 去掉 .example 并 chmod +x 后生效
+	$(INSTALL_BIN) ./files/usr/lib/mqtt-client/actions.d/announcement_set $(1)/usr/lib/mqtt-client/actions.d/announcement_set
 	$(INSTALL_DATA) ./files/usr/lib/mqtt-client/collectors.d/*.example $(1)/usr/lib/mqtt-client/collectors.d/
 	$(INSTALL_DIR) $(1)/etc/mosquitto/certs
 endef
