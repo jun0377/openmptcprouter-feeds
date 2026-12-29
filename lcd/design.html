@@ -6,85 +6,93 @@
 <title>中油测井显控看板 · 854x480 设计稿</title>
 <style>
   /* ============================================================
-     源码导航 · 屏幕序号速查（共 12 屏，顶部页签逐屏切换）
-       屏幕 01  工程模式 · 直连模式（首页默认）
-       屏幕 02  工程模式 · 聚合模式
-       屏幕 03  工程模式 · 卫星传输（左：卫星示意图 + 链路状态 / 信噪比 / 卫星参数，
-                 中：上/下行速率 + 链路时延 + 链路抖动，右：基站状态；底部与 01、02 同款功能页脚）
-       屏幕 04  运维模式 · 首页默认 · 设置入口（无页签栏：内容区上「链路设置」6 条链路
+     是为串口屏设计的UI, 字高可选: 16/24/32/40/48/56/64/72/80/96/112/128/144/160//176/192/212/236/248/254
+     源码导航 · 屏幕序号速查（共 13 屏，顶部页签逐屏切换）
+       屏幕 01  工程模式 · 自动模式（首页默认）：先探测 SIM4/SIM5 网络状态，
+                 探测过程中保持直连模式；探测结束后若 SIM4/SIM5 状态正常则保持直连
+                 （Loading 位置显示绿色对勾徽章），状态不佳才切换到聚合模式
+                 （Loading 位置显示黄色感叹号徽章）；
+                 切换实际工作模式只在本页更新当前工作模式徽标与链路列表
+                 （SIM4/SIM5 ↔ SIM1~SIM5），不跳去直连 / 聚合页；
+                 三态（探测中 / 直连 / 聚合）每 10 秒自动轮转一条
+       屏幕 02  工程模式 · 直连模式（左：SIM4/SIM5 链路状态，右：基站状态，底：功能页脚）
+       屏幕 03  工程模式 · 聚合模式（顶部聚合总览 + 5 条链路状态 + 基站状态）
+       屏幕 04  工程模式 · 卫星传输（左：卫星示意图 + 链路状态 / 信噪比 / 卫星参数，
+                 中：上/下行速率 + 链路时延 + 链路抖动，右：基站状态；底部同款功能页脚）
+       屏幕 05  运维模式 · 首页默认 · 设置入口（无页签栏：内容区上「链路设置」6 条链路
                  SIM1~SIM5 + 卫星链路，下「基站设置」4G / 5G 基站，点卡片进二级页）
-       屏幕 05  运维模式 · SIM 链路详情（一屏通吃：04 上 5 张 SIM 卡都进这一屏，
-                 页签栏只把「正在配的是哪条链路」摆出来，换链路要回 04 点对应的卡）
-       屏幕 06  运维模式 · 4G基站（基站设置页：标识与小区状态可改、参数卡片可改）
-       屏幕 07  运维模式 · 5G基站（同上，共用一个模板、数据不同）
-       屏幕 08  系统设置（独立整屏：无页眉模式切换、无页签栏，
+       屏幕 06  运维模式 · SIM 链路详情（一屏通吃：05 上 5 张 SIM 卡都进这一屏，
+                 页签栏只把「正在配的是哪条链路」摆出来，换链路要回 05 点对应的卡）
+       屏幕 07  运维模式 · 4G基站（基站设置页：标识与小区状态可改、参数卡片可改）
+       屏幕 08  运维模式 · 5G基站（同上，共用一个模板、数据不同）
+       屏幕 09  系统设置（独立整屏：无页眉模式切换、无页签栏，
                  内容区一张卡只有「恢复出厂设置」一行危险操作，点按钮弹二级确认；
-                 确认后进入屏幕 10；底部操作区「返回」）
-       屏幕 09  运维模式 · 卫星链路设置（04 上「卫星链路」卡的落点：精简版只放
+                 确认后进入屏幕 11；底部操作区「返回」）
+       屏幕 10  运维模式 · 卫星链路设置（05 上「卫星链路」卡的落点：精简版只放
                  链路开关 / 卫星系统 / 频段 / 卫星标识 四项可编辑参数，单列竖排、
                  标签与控件各对齐成一列，卡片铺满内容区只让开底部页脚）
-       屏幕 10  恢复出厂进行中（08 上「确认恢复」的落点：全屏旋转动画 +
+       屏幕 11  恢复出厂进行中（09 上「确认恢复」的落点：全屏旋转动画 +
                  「正在恢复出厂设置 / 请勿断电」，无页眉、无页签栏、无页脚，
                  设备恢复完成重启后由屏自行复位）
-       屏幕 11  开机动画（上电首屏：网格底纹 + 扫描光带 + 旋转光环 + 轨道光点 + 外扩脉冲，
+       屏幕 12  开机动画（上电首屏：网格底纹 + 扫描光带 + 旋转光环 + 轨道光点 + 外扩脉冲，
                  整屏只有「启动中」一行字；无页眉、无页签栏、无页脚，
-                 点整屏任意位置进首页（屏幕 01），真机上主控就绪后由 BootFlag.val=1 + direct_mode=1 切走）
-       屏幕 12  全键盘输入（英语）：下 2/3 是 QWERTY 键盘，上 1/3 背景全透明，
-                 露出下面的 SIM 链路详情页；屏幕 05 上点 APN / 用户名 / 密码的值框进入，
+                 点整屏任意位置进首页（屏幕 01 自动模式），真机上主控就绪后由 BootFlag.val=1 + direct_mode=1 切走）
+       屏幕 13  全键盘输入（英语）：下 2/3 是 QWERTY 键盘，上 1/3 背景全透明，
+                 露出下面的 SIM 链路详情页；屏幕 06 上点 APN / 用户名 / 密码的值框进入，
                  「确定」写回当前链路，「取消 / 点上方空白」不改数据；
                  ⇧ 为单次大写，只提供英文与 APN / 密码常用符号，无中文输入法
 
      CSS 分段与屏幕的对应（下面每段注释末尾也标了「→ 屏幕 xx」）：
-       页面外壳：内容区 …… 全部 12 屏；页眉（.bar-top，整条只有工程 / 运维两个模式按钮）
-                     屏幕 01~04（屏幕 05~07、09 是运维模式下的二级页、屏幕 08 / 10 / 11 整屏独立，
+       页面外壳：内容区 …… 全部 13 屏；页眉（.bar-top，只有工程 / 运维两个模式按钮）
+                     屏幕 01~05（屏幕 06~08、10 是运维模式下的二级页、屏幕 09 / 11 / 12 整屏独立，
                      都不给模式切换入口）；
-                     页签栏（.bar-nav）屏幕 01~03、05~07（屏幕 04 是入口页，不放页签栏）；
-                     底部栏：屏幕 01、02、03、05、06、07、08、09 用功能页脚，屏幕 04 整块不要底部，
-                     屏幕 10 / 11 整屏动画也不要页脚
-       屏幕 01、02、03 专用：基站状态卡片（.bs-card，底色随在线状态淡绿 / 淡红）+ 功能页脚（.foot-bar / .foot-btn）；
-                     屏幕 01、02 另有链路状态列表（.sim-*）
-       屏幕 05、06、07、09 专用：功能页脚（.foot-bar / .foot-btn）—— 二级设置页共用 editFoot()：
+                     页签栏（.bar-nav）屏幕 01~04、06~08（屏幕 05 是入口页，不放页签栏）；
+                     底部栏：屏幕 01~04、06、07、08、09、10 用功能页脚，屏幕 05 整块不要底部，
+                     屏幕 11 / 12 整屏动画也不要页脚
+       屏幕 01、02、03、04 专用：基站状态卡片（.bs-card，底色随在线状态淡绿 / 淡红）+ 功能页脚（.foot-bar / .foot-btn）；
+                     屏幕 01、02、03 另有链路状态列表（.sim-*）；屏幕 01 另有自动模式状态栏 .auto-bar / .auto-pill
+       屏幕 06、07、08、10 专用：功能页脚（.foot-bar / .foot-btn）—— 二级设置页共用 editFoot()：
                      两个按钮都靠右下角，左「保存&应用」右「返回」，
                      填充色区分主次：保存蓝实底（.foot-btn.primary）、返回灰实底（.foot-btn.secondary）；
-                     屏幕 08 系统设置没有可保存项，只用 backFoot() 放一枚「返回」；
-                     屏幕 10 是恢复动画页，整屏不放页脚；
+                     屏幕 09 系统设置没有可保存项，只用 backFoot() 放一枚「返回」；
+                     屏幕 11 是恢复动画页，整屏不放页脚；
                      按下时保存转黄、返回转红（.press / :active），素材按这个态导出；
-                     05、06、07、09 的「返回」跳回屏幕 04，屏幕 08 的「返回」退回来源页（data-back）
-       屏幕 03 专用：指标卡（.m-card / .m-ico / .m-txt / .m-name，横排：图标 + 名称 + 数值，图标与数值同色）
-       屏幕 04 专用：设置入口卡（.set-grid / .set-card / .set-l / .set-r / .set-ico / .set-t1 / .set-t2 / .set-go，
+                     06、07、08、10 的「返回」跳回屏幕 05，屏幕 09 的「返回」退回来源页（data-back）
+       屏幕 04 专用：指标卡（.m-card / .m-ico / .m-txt / .m-name，横排：图标 + 名称 + 数值，图标与数值同色）
+       屏幕 05 专用：设置入口卡（.set-grid / .set-card / .set-l / .set-r / .set-ico / .set-t1 / .set-t2 / .set-go，
                      上「链路设置」3 列 × 2 行、下「基站设置」2 列，整卡即触摸热区；
                      两种卡都是左右分栏 —— 链路卡左「链路图标 + 标识」、右竖排「在线状态 + 运营商」；
                      基站卡左「基站图标 + 基站名 + 在线状态 .bs-state」、
                      右竖排两行「物理小区ID / 连接用户数 .set-kv」）
-       屏幕 08 专用：系统设置用 9 宫格设置卡（.set-grid.sys 3×3 + .set-card，当前只有一张危险操作卡）
-       屏幕 10 专用：恢复出厂动画（.reset-wrap / .reset-ring，CSS 旋圈示意，整屏居中）
-       屏幕 11 专用：开机动画（.boot-wrap / .boot-core 及环、脉冲、光点，整屏居中且整屏可点）
-       弹窗（.modal / .modal-mask）…… 屏幕 01、02、03，由页脚按钮与模式页签触发：
+       屏幕 09 专用：系统设置用 9 宫格设置卡（.set-grid.sys 3×3 + .set-card，当前只有一张危险操作卡）
+       屏幕 11 专用：恢复出厂动画（.reset-wrap / .reset-ring，CSS 旋圈示意，整屏居中）
+       屏幕 12 专用：开机动画（.boot-wrap / .boot-core 及环、脉冲、光点，整屏居中且整屏可点）
+       弹窗（.modal / .modal-mask）…… 屏幕 01~04，由页脚按钮与模式页签触发：
                      「版本信息」→ 版本号 / 构建时间 / commit id / 发布说明
                      「屏幕亮度」→ .modal.sm 内一个水平滑块 + 百分比读数
                      「重启设备」→ .modal.confirm 二级确认（取消 / 确认重启）
-                     模式页签（直连 / 聚合 / 卫星传输）→ .modal.confirm.mode 二级确认
+                     模式页签（自动 / 直连 / 聚合 / 卫星传输）→ .modal.confirm.mode 二级确认
                      （确定 / 取消 + 一行「确认切换到 xx 模式吗？」提示 .confirm-tip，见 modeModal）
-                     …… 屏幕 05、06、07、09 页脚的「保存&应用」复用同一套 .modal.confirm（取消 / 确定）
-                     …… 屏幕 06、07 点设置项弹出 .modal.edit（项名 + 输入框 + 确定 / 取消，见 editItemModal）
+                     …… 屏幕 06、07、08、10 页脚的「保存&应用」复用同一套 .modal.confirm（取消 / 确定）
+                     …… 屏幕 07、08 点设置项弹出 .modal.edit（项名 + 输入框 + 确定 / 取消，见 editItemModal）
        通用控件：
-         卫星示意图 .sat-fig …… 屏幕 03 左栏（替代原环形仪表）
-         大数值 .kpi …… 屏幕 02、03、06、07
-         键值列表 .kv …… 屏幕 03 与版本信息弹窗
-         信号格 .bars …… 屏幕 01、02
-         条形仪表 .meter …… 屏幕 05~07
-         分段选择器 .seg …… 屏幕 05~07、09；链路状态徽标 .state-slot …… 屏幕 03（点击循环切换三态）
-         在线状态点 .dot / .bs-state、.sim-state（在线 / 拨号中 / 离线 / 未插卡 / 已禁用）…… 屏幕 01、02
-         页签栏里的链路状态点 .sd（同一套五色）…… 屏幕 05 的「当前链路」
-       速率面板（.row-panel / .half）…… 屏幕 02
-       聚合链路状态条（.agg-bar，五列：首列连接状态 + 4 个 KPI）…… 屏幕 02
-       可编辑值框（.inp）…… 屏幕 05、09（两屏的参数设置卡）；
-                     那支铅笔（.pen）还单独用在屏幕 06、07 的基站标识（行尾）
+         卫星示意图 .sat-fig …… 屏幕 04 左栏（替代原环形仪表）
+         大数值 .kpi …… 屏幕 03、04、07、08
+         键值列表 .kv …… 屏幕 04 与版本信息弹窗
+         信号格 .bars …… 屏幕 01、02、03
+         条形仪表 .meter …… 屏幕 06~08
+         分段选择器 .seg …… 屏幕 06~08、10；链路状态徽标 .state-slot …… 屏幕 04（点击循环切换三态）
+         在线状态点 .dot / .bs-state、.sim-state（在线 / 拨号中 / 离线 / 未插卡 / 已禁用）…… 屏幕 01、02、03
+         页签栏里的链路状态点 .sd（同一套五色）…… 屏幕 06 的「当前链路」
+       速率面板（.row-panel / .half）…… 屏幕 03
+       聚合链路状态条（.agg-bar，五列：首列连接状态 + 4 个 KPI）…… 屏幕 03
+       可编辑值框（.inp）…… 屏幕 06、10（两屏的参数设置卡）；
+                     那支铅笔（.pen）还单独用在屏幕 07、08 的基站标识（行尾）
                      与能改的参数卡片（卡头左上角）上
-       全键盘页（.kbd-layer / .kbd-panel / .kbd-key）…… 屏幕 12：
+       全键盘页（.kbd-layer / .kbd-panel / .kbd-key）…… 屏幕 13：
                      下 2/3 是英文键盘，上 1/3 完全透明，露出下面的 SIM 链路详情页
-       屏幕 05（SIM 链路详情，设置页）专用：相邻小区两栏：固定表头 + 手动滚动的文本（.roll-head / .rollview / .empty）
-       基站参数字卡片（.cells / .cell）…… 屏幕 06、07
+       屏幕 06（SIM 链路详情，设置页）专用：相邻小区两栏：固定表头 + 手动滚动的文本（.roll-head / .rollview / .empty）
+       基站参数字卡片（.cells / .cell）…… 屏幕 07、08
        背景素材导出模式（.bg-export，URL 带 ?bg=1 时挂到 body 上）…… 见 CSS 末尾那段：
                      藏掉评审外壳与「会和控件重叠的内容」（按钮 / 页签 / 数值 / 状态），
                      只留面板、边框、分隔线、标题、表头（含单位）、标签这些固定素材，
@@ -93,9 +101,9 @@
        弹窗素材导出（.bg-modal，与 ?bg=1&modal=mode 一起用）…… 见 CSS 末尾那几行：
                      只出弹窗本体，两个操作按钮留位不画（另有 pics/button/*.png），
                      遮罩换成纯色键 + 去掉投影，按两底色合成法抠成带 alpha 的 RGBA 素材
-       键盘整图导出（.bg-kbd，?bg=1&s=11&kbd=full[&shift=1]）…… 见 CSS 末尾：
+       键盘整图导出（.bg-kbd，?bg=1&s=12&kbd=full[&shift=1]）…… 见 CSS 末尾：
                      底板与全部键帽画进同一张图，&shift=1 出大写那张，
-                     pics/12-键盘 下的「键盘-背景-小写 / 大写」就是它截出来的
+                     pics/13-键盘 下的「键盘-背景-小写 / 大写」就是它截出来的
      ============================================================ */
   * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -178,6 +186,13 @@
   }
   .tools button:hover { background: var(--line2); }
 
+  /* 串口屏可用字高（px）：16 / 24 / 32 / 40 / 48 / 56 / 64 / 72 / 80 / 96 /
+     112 / 128 / 144 / 160 / 176 / 192 / 212 / 236 / 248 / 254。
+     本设计稿所有界面（13 屏 + 屏内弹窗）的 font-size 均只取上述字高，不使用中间字号：
+       16px = 正文 / 标签 / 表头 / 按钮 / 输入框（最小字高）
+       24px = 自动模式大页签 / 恢复出厂标题 / 基站大字与小区 ID / 卡片关键数值
+       32px = KPI 大数值（聚合总览速率、卫星指标卡数值）
+     评审台 / 跳转调试台外壳属于工具界面，不在串口屏设计范围内，仍保留紧凑字号 */
   /* ======================= 屏幕本体：854 x 480 ======================= */
   /* position: relative —— 弹窗遮罩（.modal-mask，position: absolute; inset: 0）以本屏为基准定位：
      评审台里活屏被 .dbg-stage .screen 的 transform 缩放，transform 本身就会建立包含块，
@@ -209,7 +224,7 @@
     border-bottom: 1px solid var(--line);
   }
   .mode-btn {
-    font-size: 12px;
+    font-size: 16px;
     font-weight: 600;
     letter-spacing: .5px;
     color: var(--txt2);
@@ -235,13 +250,13 @@
     background: #16161f;
     border-bottom: 1px solid var(--scr);
   }
-  .nav-label { font-size: 11px; color: var(--muted); }
+  .nav-label { font-size: 16px; color: var(--muted); }
   .nav-sep { width: 1px; height: 18px; background: var(--line2); margin: 0 6px; }
   .tab {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: 16px;
     padding: 4px 12px;
     border-radius: 5px;
     border: 1px solid var(--line);
@@ -250,6 +265,154 @@
     white-space: nowrap;
   }
   .tab.on { color: #11111b; background: var(--blue); border-color: var(--blue); font-weight: 600; }
+  /* 「自动模式」按钮 → 工程模式各屏（01~03、13）页签栏首位：比其它三个页签大；
+     未按下时配色与其它页签一致，按下（.on，自动模式页）时改为绿色实底 + 光晕；
+     四个模式页签互斥，同时只有一个处于按下态 */
+  .tab.auto-mode {
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: .5px;
+    padding: 8px 20px;
+    border-radius: 7px;
+  }
+  .tab.auto-mode.on {
+    border-color: var(--green);
+    background: var(--green);
+    color: #11111b;
+    box-shadow: 0 0 12px rgba(166, 227, 161, .5);
+  }
+  /* 自动模式状态栏里的探测 Loading（屏幕 01 自动模式页）：
+     48px 时钟刻度盘风格 —— 外圈 24 根密集刻度（每 15° 一根，四点整位刻度加长），
+     蓝色高亮沿外圈顺时针逐格扫过；内圈指针按 48 步/圈密集跳动，中心为探测点；
+     高度 48px 略低于 60px 状态栏，一眼能看出正在探测网络状态 */
+  .auto-clock {
+    position: relative;
+    flex: none;
+    display: inline-block;
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    background:
+      radial-gradient(circle, #dce9ff 0 2.4px, var(--blue) 3px 4px, transparent 4.6px),
+      radial-gradient(circle, rgba(137, 180, 250, .07) 0 52%, rgba(137, 180, 250, .18) 53% 55%, transparent 56%);
+  }
+  .auto-clock b {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 2px;
+    height: 5px;
+    border-radius: 1px;
+    background: rgba(137, 180, 250, .28);
+    transform-origin: 0 0;
+    transform: rotate(calc(var(--i) * 15deg)) translate(-1px, -23px);
+    animation: auto-clock-tick 1.2s linear infinite;
+    animation-delay: calc((var(--i) - 24) * 50ms);
+  }
+  .auto-clock b:nth-child(6n + 1) { height: 7px; background: rgba(137, 180, 250, .5); }
+  .auto-clock > i {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 2px;
+    height: 15px;
+    margin: -15px 0 0 -1px;
+    border-radius: 1px;
+    background: linear-gradient(180deg, #dce9ff, rgba(137, 180, 250, .2));
+    transform-origin: 50% 100%;
+    animation: auto-clock-hand 2.4s steps(48) infinite;
+  }
+  @keyframes auto-clock-tick {
+    0% { background: #dce9ff; box-shadow: 0 0 6px var(--blue); }
+    16% { background: rgba(137, 180, 250, .55); box-shadow: none; }
+    100% { background: rgba(137, 180, 250, .28); box-shadow: none; }
+  }
+  @keyframes auto-clock-hand {
+    to { transform: rotate(360deg); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .auto-clock b, .auto-clock > i { animation: none; }
+    .auto-clock b:nth-child(4n + 1) { background: rgba(137, 180, 250, .75); }
+    .auto-clock > i { transform: rotate(45deg); opacity: .65; }
+  }
+  /* 探测完毕后原 Loading 位置（48px）换成圆形结果徽章：
+     直连正常 = 绿色淡底圆 + 对勾；切换聚合 = 黄色淡底圆 + 感叹号，尺寸一致不引起状态栏跳动 */
+  .auto-result {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 48px;
+    height: 48px;
+    box-sizing: border-box;
+    border: 2px solid;
+    border-radius: 50%;
+  }
+  .auto-result svg { display: block; width: 26px; height: 26px; }
+  .auto-result.ok {
+    color: var(--green);
+    background: rgba(166, 227, 161, .14);
+    border-color: rgba(166, 227, 161, .55);
+    box-shadow: 0 0 10px rgba(166, 227, 161, .22);
+  }
+  .auto-result.warn {
+    color: var(--yellow);
+    background: rgba(249, 226, 175, .14);
+    border-color: rgba(249, 226, 175, .55);
+    box-shadow: 0 0 10px rgba(249, 226, 175, .22);
+  }
+  /* ---- 自动模式状态栏 → 屏幕 01 自动模式页 ----
+     页内顶部一条横栏：左侧探测中时放撑满栏高的 Loading 大圆 + 当前阶段与说明
+     （不再重复显示「自动模式」标签），右侧明确显示「当前实际工作模式」徽标；
+     自动模式判定切换实际工作模式时就地更新本栏与下方链路列表，不跳去直连 / 聚合页 */
+  .auto-bar {
+    flex: 0 0 60px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 0 14px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  .auto-bar-l { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .auto-bar-status { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .auto-bar-main {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--txt);
+    white-space: nowrap;
+  }
+  .auto-bar-main.good { color: var(--green); }
+  .auto-bar-main.warn { color: var(--yellow); }
+  .auto-bar-sub {
+    font-size: 16px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .auto-bar-r { flex: none; display: flex; align-items: center; gap: 9px; }
+  .auto-bar-k { font-size: 16px; color: var(--txt2); white-space: nowrap; }
+  .auto-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 5px 12px;
+    border-radius: 5px;
+    border: 1px solid var(--line2);
+    background: var(--panel2);
+    color: var(--txt);
+    font-size: 16px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .auto-pill.probing   { border-color: rgba(249, 226, 175, .45); background: rgba(249, 226, 175, .12); color: var(--yellow); }
+  .auto-pill.direct    { border-color: rgba(137, 180, 250, .55); background: rgba(137, 180, 250, .14); color: var(--blue); }
+  .auto-pill.aggregate { border-color: rgba(166, 227, 161, .50); background: rgba(166, 227, 161, .14); color: var(--green); }
   /* 链路状态点 → 屏幕 05 页签栏的「当前链路」
      配色与屏幕 01 / 02 的在线状态点同一套（在线绿 / 拨号中黄 / 离线红 / 未插卡灰 / 已禁用桃）。
      只在 .tab-cur 里用，页签（.tab）本身不带点，所以不用再处理「蓝底选中时点要反深」 */
@@ -265,7 +428,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: 16px;
     font-weight: 600;
     color: var(--txt);
     white-space: nowrap;
@@ -291,18 +454,18 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 12px;
+    font-size: 16px;
     font-weight: 600;
     color: #ffffff;
     letter-spacing: .4px;
   }
-  .tag { font-size: 10px; color: var(--muted); border: 1px solid var(--line); border-radius: 3px; padding: 1px 6px; }
+  .tag { font-size: 16px; color: var(--muted); border: 1px solid var(--line); border-radius: 3px; padding: 1px 6px; }
   .tag.blue  { color: var(--blue);   border-color: rgba(137, 180, 250, .4); }
   .tag.yellow{ color: var(--yellow); border-color: rgba(249, 226, 175, .4); }
   .tag.teal  { color: var(--teal);   border-color: rgba(148, 226, 213, .4); }
 
-  .field { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
-  .field .k { color: var(--muted); }
+  .field { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 16px; }
+  .field .k { color: var(--muted); white-space: nowrap; }
   .hr { height: 1px; background: var(--line); }
 
   /* ---- 设置入口卡 → 屏幕 04（运维模式首页）----
@@ -328,7 +491,7 @@
   /* 屏幕 08：9 宫格设置卡（3×3），后续按类别逐格增加；
      当前只有「恢复出厂设置」一张，grid 自动排在左上角第一格 */
   .set-grid.sys { grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(3, 1fr); }
-  .set-grid.sys .set-card .t { font-size: 13px; font-weight: 600; color: var(--txt); }
+  .set-grid.sys .set-card .t { font-size: 16px; font-weight: 600; color: var(--txt); }
   .set-card.danger { cursor: pointer; border-color: rgba(243, 139, 168, .45); }
   .set-card.danger:hover { border-color: var(--red); }
   /* 按下态要一眼能看出来：底色转为红半透、边框转亮红、文字也转红 */
@@ -361,8 +524,8 @@
     animation: reset-spin 1s linear infinite;
   }
   @keyframes reset-spin { to { transform: rotate(360deg); } }
-  .reset-title { font-size: 18px; font-weight: 700; color: var(--txt); }
-  .reset-tip { font-size: 12px; color: var(--muted); }
+  .reset-title { font-size: 24px; font-weight: 700; color: var(--txt); }
+  .reset-tip { font-size: 16px; color: var(--muted); }
 
   /* ---- 屏幕 11：开机动画（上电首屏，无页眉/页签栏/页脚） ----
      实际 TFT 工程用定时器逐帧播放开机动画；这里用 CSS 做等价示意：
@@ -571,8 +734,8 @@
      基站图标比链路图标大得多（18 → 54，三倍）：基站卡左栏只有图标和基站名，放大后波束弧在屏上数得清 */
   .set-ico.bts4,
   .set-ico.bts5 { width: 54px; height: 54px; color: var(--mauve); }
-  .set-t1 { font-family: monospace; font-size: 17px; font-weight: 700; color: var(--txt); letter-spacing: .5px; }
-  .set-t2 { font-size: 11px; color: var(--muted); }
+  .set-t1 { font-family: monospace; font-size: 24px; font-weight: 700; color: var(--txt); letter-spacing: .5px; }
+  .set-t2 { font-size: 16px; color: var(--muted); }
   /* 基站卡的在线 / 离线不再另起一套：整块复用屏幕 01 基站卡头里那枚 .bs-state
      （13px + 9px 圆点 + 绿 / 红），本屏把它摆在左栏基站名的后方，两屏状态长得一模一样 */
   /* 基站卡右栏的物理小区ID / 连接用户数：标签 muted 小字 + 等宽数值，整行贴右边缘。
@@ -581,7 +744,7 @@
      4G 卡第一行是 3 位的 '231'，不锁宽这一行的行宽就会短 10px，
      两行的标签右缘错开、屏上换成 4 位值也没有落脚的地方 */
   .set-kv { display: flex; align-items: baseline; gap: 5px; }
-  .set-kv .k { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .set-kv .k { font-size: 16px; color: var(--muted); white-space: nowrap; }
   .set-kv .v { font-family: monospace; font-size: 16px; font-weight: 700; color: var(--txt2);
                min-width: 39px; text-align: right; }
   /* 卫星链路卡的状态徽标：配色直接套屏幕 03「链路状态」的三态（.state-slot.st-*），
@@ -590,7 +753,7 @@
      卡片上的状态与屏幕 03 始终一致，也方便在设计串口屏时把三态宽度都量出来 */
   .set-card .state-slot {
     display: inline-block; padding: 1px 8px; border-radius: 5px;
-    font-size: 11px; font-weight: 600; color: #11111b;
+    font-size: 16px; font-weight: 600; color: #11111b;
   }
   .set-go { position: absolute; right: 9px; bottom: 8px; width: 13px; height: 13px; color: var(--line2); }
   .set-go svg { display: block; width: 100%; height: 100%; }
@@ -625,9 +788,9 @@
 
   /* ---- 大数值 → 屏幕 02、03、06、07 ---- */
   .kpi { display: flex; align-items: baseline; gap: 6px; }
-  .kpi .num { font-family: monospace; font-size: 36px; font-weight: 700; line-height: 1.05; color: var(--green); }
-  .kpi .u { font-size: 11px; color: var(--muted); }
-  .kpi .of { font-size: 18px; color: var(--muted); }
+  .kpi .num { font-family: monospace; font-size: 32px; font-weight: 700; line-height: 1.05; color: var(--green); }
+  .kpi .u { font-size: 16px; color: var(--muted); }
+  .kpi .of { font-size: 24px; color: var(--muted); }
 
   /* ---- 指标卡（图标 + 名称 + 数值） → 屏幕 03 中栏四张指标卡 ----
      卡片走横排：左侧一枚圆形图标当徽章，右侧名称与数值上下两行。
@@ -640,10 +803,10 @@
   .m-ico { flex: none; width: 30px; height: 30px; display: block; }
   .m-ico svg { display: block; width: 100%; height: 100%; }
   .m-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .m-name { font-size: 12px; font-weight: 600; color: var(--txt); letter-spacing: .4px; }
+  .m-name { font-size: 16px; font-weight: 600; color: var(--txt); letter-spacing: .4px; }
 
   /* ---- 键值列表 → 屏幕 03 ---- */
-  .kv { display: flex; align-items: center; justify-content: space-between; font-size: 12px; padding: 5px 0; border-bottom: 1px dashed rgba(69, 71, 90, .45); }
+  .kv { display: flex; align-items: center; justify-content: space-between; font-size: 16px; padding: 5px 0; border-bottom: 1px dashed rgba(69, 71, 90, .45); }
   .kv:last-child { border-bottom: none; }
   .kv .k { color: var(--muted); }
   .kv .v { font-family: monospace; color: var(--txt); }
@@ -664,8 +827,8 @@
 
   /* ---- 分段选择器 → 屏幕 05~07。屏幕 05 上这几排是能点的开关（.seg 上带 data-f），
      所以给个手型；屏幕 06、07 的只是标尺，不可点，保持默认指针 */
-  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
-  .seg > span { font-size: 11px; line-height: 20px; padding: 0 12px; color: var(--muted); background: var(--panel2); }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; flex: none; }
+  .seg > span { font-size: 16px; line-height: 22px; padding: 0 7px; color: var(--muted); background: var(--panel2); white-space: nowrap; }
   .seg > span.on { color: #11111b; background: var(--green); font-weight: 600; }
   .seg > span.on.bad { background: var(--red); }
   .seg[data-f] > span { cursor: pointer; }
@@ -678,7 +841,7 @@
      「标题 + 3 个选择器 + 3 个值框」正好落在卡内，六行都不会顶到卡片下边框 */
   .inp { display: inline-flex; align-items: center; gap: 6px; padding: 0 7px;
          background: var(--panel2); border: 1px solid var(--line2); border-radius: 5px; }
-  .inp .v { font-family: monospace; font-size: 12px; line-height: 16px; color: var(--txt); }
+  .inp .v { font-family: monospace; font-size: 16px; line-height: 20px; color: var(--txt); white-space: nowrap; }
 
   /* 铅笔 = 「这一项能改」的提示图标 —— 屏幕 05 / 09 的可编辑值框行尾一支，
      屏幕 06 / 07 的基站标识行尾与能改的参数小卡片（.cell）左上角也各点一支，
@@ -698,7 +861,13 @@
   .kbd-top {
     position: relative; flex: 0 0 160px; background: transparent; cursor: pointer;
     display: flex; flex-direction: column; justify-content: flex-end; gap: 6px;
-    padding: 0 10px 8px;                 /* 左右 10px 与键盘面板一致，标点排才能和数字排对齐 */
+    padding: 0 10px 2px;                 /* 左右 10px 与键盘面板一致，标点排才能和数字排对齐 */
+  }
+  /* 输入读数条 + 两排标点键整体坐在一块深色底板上（上 1/3 其余区域仍透明露出底层页面），
+     16px 字高下避免底层页面的文字从控件缝隙里透出来 */
+  .kbd-controls {
+    display: flex; flex-direction: column; gap: 6px; padding: 6px;
+    background: rgba(17, 17, 27, .92); border: 1px solid var(--line); border-radius: 8px;
   }
   .kbd-target {
     display: flex; align-items: center; gap: 8px; padding: 8px 10px;
@@ -706,13 +875,12 @@
     background: var(--scr); border: 1px solid var(--blue); border-radius: 6px;
     box-shadow: 0 0 0 2px rgba(137, 180, 250, .18), 0 8px 20px rgba(0, 0, 0, .55);
   }
-  /* 输入框下面那两排常用标点：上面一排 10 枚与键盘数字排对齐，下面一排 9 枚放其余符号；
-     它仍落在透明的上 1/3 里，所以不加底板，只让键帽浮在页面上 */
+  /* 输入框下面那两排常用标点：上面一排 10 枚与键盘数字排对齐，下面一排 9 枚放其余符号 */
   .kbd-punct { display: flex; gap: 6px; height: 28px; }
-  .kbd-key.punct { flex: 1; height: 28px; font-size: 14px; }
-  .kbd-label { flex: none; font-size: 11px; font-weight: 600; color: var(--blue); }
+  .kbd-key.punct { flex: 1; height: 26px; font-size: 16px; border-radius: 4px; }
+  .kbd-label { flex: none; font-size: 16px; font-weight: 600; color: var(--blue); }
   .kbd-value {
-    flex: 1; min-width: 0; font-family: monospace; font-size: 15px; line-height: 18px;
+    flex: 1; min-width: 0; font-family: monospace; font-size: 16px; line-height: 20px;
     color: var(--txt); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .kbd-value .ph { color: var(--muted); font-style: normal; }
@@ -730,14 +898,14 @@
   .kbd-key {
     flex: 1; display: flex; align-items: center; justify-content: center;
     background: #45475a; border: 1px solid #585b70; border-radius: 6px;   /* 键帽再亮一档，凸出键盘底板 */
-    font-size: 15px; color: var(--txt); cursor: pointer; user-select: none;
+    font-size: 16px; color: var(--txt); cursor: pointer; user-select: none;
   }
   .kbd-key:hover { border-color: var(--blue); color: var(--blue); }
   .kbd-key:active { background: #585b70; }
-  .kbd-key.fn { font-size: 11px; color: var(--txt2); }
+  .kbd-key.fn { font-size: 16px; color: var(--txt2); }
   .kbd-key.wide { flex: 1.6; }
   .kbd-key.sym { flex: .9; }
-  .kbd-key.space { flex: 3.2; font-size: 12px; color: var(--txt2); }
+  .kbd-key.space { flex: 3.2; font-size: 16px; color: var(--txt2); }
   .kbd-key.on { background: var(--blue); border-color: var(--blue); color: #11111b; font-weight: 600; }
   .kbd-key.primary { background: var(--blue); border-color: var(--blue); color: #11111b; font-weight: 600; }
   .kbd-key.primary:hover { background: #a6c8ff; color: #11111b; }
@@ -746,29 +914,43 @@
   .meter { display: block; width: 100%; height: 7px; border-radius: 4px; background: var(--line); overflow: hidden; }
   .meter i { display: block; height: 100%; border-radius: 4px; }
 
-  /* ---- 相邻小区两栏（固定表头 + 手动滚动的文本） → 屏幕 05 下半屏 ----
-     屏上每一栏就是一个滑动文本控件：表头固定，下面是同一段等宽文字，手指拖动才滚
+  /* ---- SIM 链路详情上半屏三张设置卡 → 屏幕 06 ----
+     16px 字高下把三张卡的上下内边距和行距收紧一档，让 6 行参数正好落在 204px 的
+     上半行里；下半屏相邻小区仍是「固定表头 + 可手动滚动」的滑动文本控件 */
+  .sim-set-panel, .lock-panel { padding: 6px 8px; gap: 4px; }
+  .sim-set-panel .field, .lock-panel .field { gap: 6px; }
+  .panel-title .cell-hint { white-space: nowrap; }
+
+  /* ---- 相邻小区两栏（固定表头 + 手动滚动） → 屏幕 06 下半屏 ----
+     屏上每一栏就是一个滑动文本控件：表头固定，下面是同一套等宽网格行，手指拖动才滚
      （下半屏并排两块，左边 LTE、右边 NR-5G）。
-     设计稿照抄这个结构 —— 表头与每一行都是同一套等宽网格（cellLine 补空格对齐），
-     字号行高也一致，两行必定对得上；.rollview 是滚动视窗，行数多于一屏时
-     出滚动条（设计稿上就是滚轮 / 触摸拖动），不自动滚，所以内容只有一份、没有动画。
-     滚动条特意画细（4px），与屏上滑动文本控件那条窄滚动条一个观感 */
-  .roll-head { margin: 0; font-family: monospace; font-size: 12px; line-height: 17px; color: var(--txt2);
-               padding-bottom: 4px; border-bottom: 1px solid var(--line); white-space: pre; }
+     16px 字高下每栏内宽约 395px，五列按「ARFCN 52 + PCI 100 + 其余三列均分」铺满，
+     行高 22px；.rollview 是滚动视窗，行数多于一屏时出细滚动条，不自动滚 */
+  .nb-panel { padding: 6px 5px; gap: 4px; }
+  .nb-grid {
+    display: grid;
+    grid-template-columns: 52px 100px 1fr 1fr 1fr;
+    column-gap: 2px;
+    font-family: monospace;
+    font-size: 16px;
+    line-height: 22px;
+    color: var(--txt2);
+    white-space: nowrap;
+  }
+  .nb-head { padding-bottom: 3px; border-bottom: 1px solid var(--line); }
   .rollview { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin;
               scrollbar-color: var(--line2) transparent; }
-  .rollview pre { margin: 0; font-family: monospace; font-size: 12px; line-height: 17px; color: var(--txt2); white-space: pre; }
   .rollview::-webkit-scrollbar { width: 4px; }
   .rollview::-webkit-scrollbar-track { background: transparent; }
   .rollview::-webkit-scrollbar-thumb { background: var(--line2); border-radius: 2px; }
 
-  .empty { flex: 1; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--muted); }
+  .empty { flex: 1; display: flex; align-items: center; justify-content: center; font-size: 16px; color: var(--muted); }
 
   /* ---- 速率面板 + 聚合总览（.row-panel / .half） → 屏幕 02 ---- */
   .row-panel { flex-direction: row; align-items: center; gap: 0; }
   .half { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 6px; padding: 0 12px; border-left: 1px solid var(--line); }
   .half:first-child { border-left: none; padding-left: 0; }
-  .half > .k { font-size: 11px; color: var(--muted); }
+  .half > .k { font-size: 16px; color: var(--muted); }
 
   /* ---- 聚合链路状态条（连接状态 / 实时上下行速率 / 时延 / 链路数） → 屏幕 02 ----
      五列同构：上 = .k 标签，下 = 值行；
@@ -776,7 +958,7 @@
   .agg-bar {
     background-image: linear-gradient(90deg, rgba(137, 180, 250, .12), rgba(148, 226, 213, .05) 58%, transparent);
   }
-  .agg-bar .kpi .num { font-size: 30px; }
+  .agg-bar .kpi .num { font-size: 32px; }
   .agg-bar .agg-state {
     justify-content: flex-start;         /* 状态正文靠左，与四列数值同一起点 */
     align-items: flex-end;               /* 贴值行底边 */
@@ -804,12 +986,12 @@
   /* 卡头（卡片的左上角）：铅笔 + 参数名 —— 能改的卡片把铅笔排在参数名前面，
      提示整张卡片可点；「工作模式」那张是选择器、没有铅笔，参数名就顶到左边 */
   .cell-head { display: flex; align-items: center; gap: 5px; }
-  .cell .k { font-size: 11px; color: var(--muted); }
+  .cell .k { font-size: 16px; color: var(--muted); }
   /* 值这一行排成横向 flex：等宽数值 +（单位 <small>）—— 屏幕 06、07 的
      每个参数都是可设置项，单位小一号排在数值后面，铅笔在卡头、不进这一行 */
   .cell .v { display: flex; align-items: center;
-             font-family: monospace; font-size: 19px; font-weight: 700; color: var(--txt); }
-  .cell .v small { font-size: 11px; font-weight: 400; color: var(--muted); margin-left: 4px; }
+             font-family: monospace; font-size: 24px; font-weight: 700; color: var(--txt); }
+  .cell .v small { font-size: 16px; font-weight: 400; color: var(--muted); margin-left: 6px; }
   /* 卡片里的选择器（屏幕 06、07 的「工作模式」FDD / TDD）：
      卡片是竖排 flex，.seg 作为它的子项会被拉满整格宽；而 .seg 里的按钮是按文字宽度排的，
      两个按钮只占左侧一小段，右边那截空在 .seg 的边框里 —— 看着就像多了一个空白按钮。
@@ -817,16 +999,17 @@
   .cell .seg > span { flex: 1; text-align: center; }
   /* 卡内 / 卡头小字：屏幕 06、07 用来写容量说明，屏幕 05 锁小区卡用来写锁定后的行为
      （放在卡头右侧，标题是加粗的，这里压回常规字重） */
-  .cell-hint { font-size: 11px; font-weight: 400; color: var(--muted); }
+  .cell-hint { font-size: 16px; font-weight: 400; color: var(--muted); }
 
   /* ---- 链路状态列表 → 屏幕 01（直连 · SIM4/SIM5 两条）、屏幕 02（聚合 · 5 条） ---- */
   .sim-head, .sim-row {
     display: grid;
-    grid-template-columns: 56px 72px 58px 100px 1fr 50px;
-    gap: 8px;
+    grid-template-columns: 48px 90px 68px 110px 1fr 66px;
+    gap: 6px;
     align-items: center;
   }
-  .sim-head { font-size: 11px; color: var(--txt2); padding-bottom: 5px; border-bottom: 1px solid var(--line); }
+  .sim-head > span, .sim-row > span { min-width: 0; white-space: nowrap; }
+  .sim-head { font-size: 16px; color: var(--txt2); padding-bottom: 5px; border-bottom: 1px solid var(--line); }
   /* 表头与值行同用一套栅格，故纵向天然对齐；「信号强度」「实时带宽」两列的内容
      都是由多个元素拼成的组合（信号格 + 信号值、↑ + ↓），故标题居中于该列，
      下方内容整体居中，标题正落在组合内容的正中 */
@@ -834,12 +1017,12 @@
   .sim-head > span:nth-child(5) { text-align: center; }
   .sim-head > span:last-child { text-align: right; }
   .sim-list { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-  .sim-row { flex: 1; font-size: 12px; border-bottom: 1px solid rgba(49, 50, 68, .55); }
+  .sim-row { flex: 1; font-size: 16px; border-bottom: 1px solid rgba(49, 50, 68, .55); }
   .sim-row:last-child { border-bottom: none; }
   /* 直连模式（屏幕 01）只有 SIM4 / SIM5 两条链路，行不做撑高：
      行高与聚合模式（屏幕 02 的 5 行均分结果，31px）保持一致，余下空间留空 */
-  .panel:not(.sim-agg) .sim-row { flex: none; height: 31px; }
-  .sim-name { font-family: monospace; font-size: 13px; font-weight: 700; color: var(--txt); }
+  .panel:not(.sim-agg) .sim-row { flex: none; height: 34px; }
+  .sim-name { font-family: monospace; font-size: 16px; font-weight: 700; color: var(--txt); }
   /* 运营商列 = 官方 logo + 运营商名称
      图形一律放进 14×14 的方框内等比缩放（contain）：中国移动 / 中国电信的图形接近正方形、
      中国联通的「中国结」本身更扁宽（约 4:3），若统一按高 14px 放会把联通的图标撑得比另两家
@@ -848,7 +1031,7 @@
   .sim-op .op-logo { display: block; flex: none; width: 14px; height: 14px; object-fit: contain; }
   /* 在线状态五种：在线（绿）/ 拨号中（黄，链路正在建立）/ 离线（红）/ 未插卡（灰，卡槽为空）/
      已禁用（橙，链路被停用，非故障，不加呼吸辉光） */
-  .sim-state { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
+  .sim-state { display: flex; align-items: center; gap: 5px; font-size: 16px; color: var(--muted); }
   .sim-state .dot { width: 6px; height: 6px; background: var(--red); box-shadow: none; }   /* 离线：红点 */
   .sim-state.on { color: var(--green); }
   .sim-state.on .dot { background: var(--green); box-shadow: 0 0 6px rgba(166, 227, 161, .85); }
@@ -858,8 +1041,8 @@
   .sim-state.disabled { color: var(--peach); }
   .sim-state.disabled .dot { background: var(--peach); }
   .sim-sig { display: flex; justify-content: center; align-items: center; gap: 7px; }
-  .sim-dbm { font-family: monospace; font-size: 11px; color: var(--txt2); }
-  .sim-rate { display: flex; justify-content: center; gap: 10px; font-family: monospace; font-size: 12px; font-weight: 600; }
+  .sim-dbm { font-family: monospace; font-size: 16px; color: var(--txt2); }
+  .sim-rate { display: flex; justify-content: center; gap: 6px; font-family: monospace; font-size: 16px; font-weight: 600; white-space: nowrap; }
   /* 方向箭头恒为彩色（↑ blue / ↓ yellow），只有数值在无流量时转灰（.idle）：
      箭头与流量无关，做成静态素材即可 —— 串口屏上「上行箭头 / 下行箭头」各一张图，
      不必再为「有流量 / 无流量」各出一张 */
@@ -867,7 +1050,7 @@
   .sim-rate .down { color: var(--yellow); }
   .sim-rate .idle { color: var(--line2); }
   .sim-rate .arw  { font-style: normal; }
-  .sim-ping { font-family: monospace; font-size: 12px; color: var(--mauve); text-align: right; }
+  .sim-ping { font-family: monospace; font-size: 16px; color: var(--mauve); text-align: right; }
   .sim-ping.idle { color: var(--line2); }
 
   /* 屏幕 02 专属：数值位宽固定 —— 「实时带宽 / 时延」的单位已提到表头（/Mbps、/ms），
@@ -876,13 +1059,14 @@
      故把横向空间重新分配：链路 / 运营商 / 在线状态 / 信号强度四列放宽，
      带宽列收窄到刚好容下 ↑/↓ 两个数值 */
   .sim-agg .sim-head, .sim-agg .sim-row {
-    grid-template-columns: 48px 72px 60px 94px 1fr 50px;
-    gap: 8px;
+    grid-template-columns: 48px 90px 68px 110px 1fr 66px;
+    gap: 6px;
   }
   /* 前导空格 + 右对齐，位宽不足处留白；单位已一律提到表头，故右侧不再留后缀间隙 */
   .fix-fw { display: inline-block; font-style: normal; text-align: right; }
   .fix-fw.f3 { min-width: 3ch; }
   .fix-fw.f4 { min-width: 4ch; }
+  .fix-fw.f5 { min-width: 5ch; }
   .fix-fw.f6 { min-width: 6ch; }
 
   /* ---- 基站状态卡片（上下两张） → 屏幕 01、02、03 ---- */
@@ -902,19 +1086,19 @@
   .bs-card.on  { background: rgba(166, 227, 161, .10); border-color: rgba(166, 227, 161, .40); }
   .bs-card.off { background: rgba(243, 139, 168, .10); border-color: rgba(243, 139, 168, .40); }
   .bs-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .bs-name { font-size: 13px; font-weight: 700; color: var(--txt); }
-  .bs-meta { display: flex; align-items: baseline; gap: 16px; }
-  .bs-meta > .bs-kv { flex: 1; min-width: 0; }
-  .bs-kv { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
+  .bs-name { font-size: 16px; font-weight: 700; color: var(--txt); }
+  .bs-meta { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+  .bs-meta > .bs-kv { flex: none; min-width: 0; }
+  .bs-kv { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; white-space: nowrap; }
   /* 标签不许折行：单个指标列只有 101px，「物理小区ID」在 5G 卡（4 位数字值）会差几个像素
      被挤成两行；这里锁死单行，并靠缩小与数值之间的最小间距腾出余量。
      数值是右对齐的定宽占位，多余空间仍会由 space-between 补到标签与数值之间，视觉间距不变 */
-  .bs-kv .k { font-size: 11px; color: var(--muted); white-space: nowrap; }
-  .bs-id  { font-family: monospace; font-size: 18px; font-weight: 700; color: var(--blue);  letter-spacing: .5px; }
-  .bs-num { font-family: monospace; font-size: 18px; font-weight: 700; color: var(--green); }
+  .bs-kv .k { font-size: 16px; color: var(--muted); white-space: nowrap; }
+  .bs-id  { font-family: monospace; font-size: 24px; font-weight: 700; color: var(--blue);  letter-spacing: .5px; }
+  .bs-num { font-family: monospace; font-size: 24px; font-weight: 700; color: var(--green); }
   /* 基站卡的在线 / 离线：比链路行里的状态字略放大一档，卡片里的状态更好认
      （只覆盖 .bs-state 内的圆点，链路行的 .sim-state .dot 不受影响） */
-  .bs-state { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  .bs-state { display: flex; align-items: center; gap: 6px; font-size: 16px; color: var(--muted); }
   .bs-state .dot { width: 9px; height: 9px; }
   .bs-state.on  { color: var(--green); }
   .bs-state.off { color: var(--red); }
@@ -928,7 +1112,7 @@
     padding: 0 12px;
     background: var(--panel);
     border-top: 1px solid var(--line);
-    font-size: 11px;
+    font-size: 16px;
     color: var(--muted);
   }
 
@@ -953,7 +1137,7 @@
     border-radius: 5px;
     background: var(--panel2);
     color: var(--muted);                 /* 与 pics/button 下按钮素材的文字色一致，不随正文提亮 */
-    font-size: 12px;
+    font-size: 16px;
     cursor: pointer;                     /* 「版本信息」可点击弹出弹窗 */
   }
   .foot-btn svg { width: 14px; height: 14px; flex: none; }
@@ -1007,7 +1191,7 @@
     border-bottom: 1px solid var(--line);
   }
   .modal-head svg { width: 14px; height: 14px; flex: none; color: var(--blue); }
-  .modal-title { font-size: 13px; font-weight: 600; color: var(--txt); letter-spacing: .4px; }
+  .modal-title { font-size: 16px; font-weight: 600; color: var(--txt); letter-spacing: .4px; }
   .modal-close {
     margin-left: auto;
     display: flex;
@@ -1025,7 +1209,7 @@
   .modal-body { padding: 6px 12px 12px; display: flex; flex-direction: column; }
   .ver-list { display: flex; flex-direction: column; }
   .ver-notes { margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 5px; }
-  .ver-notes > .k { font-size: 11px; color: var(--muted); }
+  .ver-notes > .k { font-size: 16px; color: var(--muted); }
   /* 发布说明由上位机按运行版本下发，屏上是一个文本控件，故设计稿里不排真实条目：
      只画一个与原来四条说明等高的空文本框，边框标出文本控件的落位与大小，内部留空 */
   .ver-box { height: 72px; border: 1px solid var(--line2); border-radius: 5px; }
@@ -1067,7 +1251,7 @@
     background: #fff;
     box-shadow: 0 0 0 2px var(--blue), 0 1px 3px rgba(0, 0, 0, .55);
   }
-  .bright-val { flex: none; width: 36px; text-align: right; font-size: 13px; color: var(--txt); }
+  .bright-val { flex: none; width: 48px; text-align: right; font-size: 16px; color: var(--txt); white-space: nowrap; }
 
   /* 二级确认弹窗 → 屏幕 01、02 的「重启设备」与屏幕 05、08 的「保存&应用」
      只有一行按钮，无提示文案；左「确认」右「取消」，两个按钮在弹窗内水平居中。
@@ -1079,10 +1263,10 @@
   .modal.confirm.factory { width: 420px; }
   .modal.confirm.factory .confirm-tip {
     padding: 14px 18px 0;
-    font-size: 14px;
+    font-size: 16px;
     line-height: 22px;
   }
-  .modal.confirm.factory .cbtn { height: 30px; padding: 0 20px; font-size: 13px; }
+  .modal.confirm.factory .cbtn { height: 30px; padding: 0 20px; font-size: 16px; }
   /* 确认恢复按钮用不透明底色与边框：等价于原来的红 16% / 50% 叠在弹窗底色上，
      导出素材时不依赖背景透出，串口屏上直接整块贴图 */
   .modal.confirm.factory .cbtn.danger {
@@ -1112,7 +1296,7 @@
      确定＝主操作：未按下蓝实底、按下转黄；取消＝退出：未按下灰实底、按下转红。
      .press 是状态类（导按钮素材时挂上它），:active 让评审台里按住按钮就能看到，两处共用这一份声明。
      「重启设备」那枚不带 .btn-uni，不受这里影响 */
-  .modal.btn-uni .cbtn { height: 32px; padding: 0 30px; font-size: 13px; }
+  .modal.btn-uni .cbtn { height: 32px; padding: 0 30px; font-size: 16px; }
   .modal.btn-uni .cbtn.primary { background: var(--blue); border-color: var(--blue); color: #11111b; font-weight: 600; }
   .modal.btn-uni .cbtn.cancel  { background: var(--line); border-color: var(--line); color: var(--txt2); }
   .modal.btn-uni .cbtn.primary.press, .modal.btn-uni .cbtn.primary:active
@@ -1125,7 +1309,7 @@
      两个按钮走上面那套统一规格（.btn-uni），与「保存并应用」同尺寸、同两态 */
   .modal.confirm.mode { width: 340px; }
   .modal.confirm.mode .modal-head svg { color: var(--yellow); }
-  .confirm-tip { padding: 8px 14px 0; text-align: center; font-size: 13px; line-height: 19px; color: var(--txt2); }
+  .confirm-tip { padding: 8px 14px 0; text-align: center; font-size: 16px; line-height: 22px; color: var(--txt2); }
   .confirm-tip b { color: var(--txt); font-weight: 600; }
   .confirm-foot { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 16px 12px 14px; }
   /* 弹窗按钮底座：26px 高的小号胶囊。「重启设备」那枚的主按钮（.cbtn.danger）用它，
@@ -1139,11 +1323,11 @@
     border-radius: 5px;
     background: var(--panel2);
     color: var(--txt2);
-    font-size: 12px;
+    font-size: 16px;
     cursor: pointer;
   }
   .cbtn:hover { border-color: var(--muted); color: var(--txt); }
-  .cbtn.cancel { height: 32px; padding: 0 30px; font-size: 13px; }   /* 比「确认重启」宽高都大一档 */
+  .cbtn.cancel { height: 32px; padding: 0 30px; font-size: 16px; }   /* 比「确认重启」宽高都大一档 */
   .cbtn.danger { border-color: rgba(243, 139, 168, .5); background: rgba(243, 139, 168, .16); color: var(--red); font-weight: 600; }
   .cbtn.danger:hover { background: rgba(243, 139, 168, .28); }
 
@@ -1152,12 +1336,12 @@
      两个按钮走上面那套统一规格（.btn-uni），与「保存并应用」同尺寸、同两态 */
   .modal.edit { width: 360px; }
   .modal.edit .modal-head svg { color: var(--mauve); }       /* 编辑用紫色铅笔，与卡片上的笔呼应 */
-  .edit-name { font-size: 11px; color: var(--muted); margin-bottom: 5px; }
+  .edit-name { font-size: 16px; color: var(--muted); margin-bottom: 5px; }
   .edit-inp {
     height: 30px;
     padding: 0 9px;
     font-family: monospace;
-    font-size: 13px;
+    font-size: 16px;
     color: var(--txt);
     background: var(--panel2);
     border: 1px solid var(--line2);
@@ -1169,7 +1353,7 @@
   .edit-hit { cursor: pointer; }
   .edit-hit:hover { border-color: var(--line2); }
 
-  /* ---- 文本 / 颜色工具类 → 全部 12 屏通用 ---- */
+  /* ---- 文本 / 颜色工具类 → 全部 13 屏通用 ---- */
   .mono { font-family: monospace; }
   .muted { color: var(--muted); }
   .good { color: var(--green); }
@@ -1307,6 +1491,8 @@
   /* ② 链路状态列表：运营商（含 logo）、在线状态（含圆点）、信号格 / dBm、时延 */
   .bg-export .sim-op, .bg-export .sim-state, .bg-export .sim-sig,
   .bg-export .sim-ping { visibility: var(--bg-vis); }
+  /* 自动模式页（屏幕 01）状态栏：随探测进度 / 实际工作模式变化，底图默认隐藏、keep=1 时保留 */
+  .bg-export .auto-bar { visibility: var(--bg-vis); }
   /* 实时带宽列只藏两个数值（.up / .down 里那个 6ch 定宽的数字 span），
      ↑ / ↓ 两支箭头是固定素材（恒为蓝 / 黄，与有没有流量无关），要留在底图上：
      数值照旧占位，箭头就落在设计稿的坐标上，串口屏的数值控件叠上去即可 */
@@ -1449,7 +1635,7 @@
     </span>
   </header>
 
-  <!-- 跳转调试台（评审用外壳，不属于设计稿内容）：把 12 屏装进一块可点击的 854×480 活屏，
+  <!-- 跳转调试台（评审用外壳，不属于设计稿内容）：把 13 屏装进一块可点击的 854×480 活屏，
        验证页眉模式切换 / 页签跳转 / 页脚弹窗与跳转；内容由末尾「八、跳转调试台」的 JS 渲染 -->
   <section class="dbg">
     <div class="dbg-head">
@@ -1473,7 +1659,7 @@
 
 <script>
 /* ============================================================
-   源码导航 · 十个页面的源码位置
+   源码导航 · 各屏幕的源码位置
      页面序号与函数的对应关系（每个函数 = 一个屏幕的完整 HTML）：
        屏幕 01  renderDirect()            …… 四、十个页面 → 「屏幕 01」
        屏幕 02  renderAgg()               …… 四、十个页面 → 「屏幕 02」
@@ -1532,6 +1718,11 @@
                                               「请勿断电，完成后设备将自动重启」，
                                               无页眉、无页签栏、无页脚；实际 TFT 工程用
                                               定时器切帧实现旋转，设备重启后本屏随之复位
+       屏幕 13  renderAuto()               …… 自动模式专用页（工程模式 01~03 页签确认后进入）：
+                                              顶部 .auto-bar 显示探测阶段与「当前实际工作模式」，
+                                              探测中 / SIM4~SIM5 状态好（直连，仅 SIM4/SIM5）/
+                                              状态不佳（聚合，SIM1~SIM5）都在本页内切换，
+                                              不跳到直连 / 聚合页；三态每 10 秒自动轮转
 
      修改某一屏时怎么找：
        · 想改某一屏的排版/字段 → 直接跳到「四、十个页面」里对应的 renderXxx()
@@ -1722,23 +1913,23 @@ const BTS5 = {
   ]
 };
 
-/* 屏幕 05（SIM 链路详情）在「五、页面清单」SCREENS 里的下标，也就是屏幕号 05 减 1。
-   屏幕 04 的 5 张 SIM 卡指向这一屏，常量放这里免得两处各写一个 4 */
-const SIM_PAGE = 4;
+/* 各屏在「五、页面清单」SCREENS 里的下标 = 屏幕号 - 1。
+   自动模式排在最前作屏幕 01（首页默认），其后依次是直连 / 聚合 / 卫星传输，
+   运维模式首页从屏幕 05 起，其余各屏顺延一号 */
+const AUTO_PAGE     = 0;    /* 屏幕 01 工程模式 · 自动模式（首页默认） */
+const DIRECT_PAGE   = 1;    /* 屏幕 02 工程模式 · 直连模式 */
+const AGG_PAGE      = 2;    /* 屏幕 03 工程模式 · 聚合模式 */
+const SAT_PAGE      = 3;    /* 屏幕 04 工程模式 · 卫星传输 */
+const OPS_HOME_PAGE = 4;    /* 屏幕 05 运维模式 · 首页默认 · 设置入口 */
+const SIM_PAGE      = 5;    /* 屏幕 06 运维模式 · SIM 链路详情 */
+const SAT_SET_PAGE  = 9;    /* 屏幕 10 运维模式 · 卫星链路设置 */
 
-/* 屏幕 09（卫星链路设置）在 SCREENS 里的下标，也就是屏幕号 09 减 1。
-   屏幕 04 的「卫星链路」入口卡指向这一屏，常量放这里免得两处各写一个 8 */
-const SAT_PAGE = 8;
+/* 屏幕 07 / 08（4G基站 / 5G基站）紧跟在 SIM 链路详情后面两屏 */
+const BTS4_PAGE = SIM_PAGE + 1;   /* 屏幕 07 */
+const BTS5_PAGE = SIM_PAGE + 2;   /* 屏幕 08 */
 
-/* 屏幕 06 / 07（4G基站 / 5G基站）在 SCREENS 里的下标，也就是屏幕号减 1，
-   排在屏幕 05 后面两屏 */
-const BTS4_PAGE = SIM_PAGE + 1;   /* 屏幕 06 */
-const BTS5_PAGE = SIM_PAGE + 2;   /* 屏幕 07 */
-
-/* 屏幕 12（全键盘页）在 SCREENS 里的下标 = 屏幕号减 1。
-   本屏追加在数组末尾（屏幕 11 之后），这样前面各屏的下标都不用动；
-   屏幕 05 的三个可编辑值框点开的就是这一屏 */
-const KBD_PAGE = 11;
+/* 屏幕 13（全键盘页）在数组末尾；屏幕 06 的三个可编辑值框点开的就是这一屏 */
+const KBD_PAGE = 12;
 
 /* 屏幕 06 / 07 上那排「小区状态」开关写回哪里：key（BTS4.key / BTS5.key）
    → d = 要写的基站数据、page = 这一屏在 SCREENS 里的下标（写完就地重渲染哪一屏），
@@ -1766,7 +1957,7 @@ const OPS_HOME_LINKS = SIMS.map((s, i) => ({
     st: { cls: SIM_STATE[s.state].cls, text: s.state },
     go: SIM_PAGE, sim: i
   })).concat([{
-    ico: 'sat', t1: '卫星链路', slot: LINK_STATES[linkIdx], go: SAT_PAGE, sim: null
+    ico: 'sat', t1: '卫星链路', slot: LINK_STATES[linkIdx], go: SAT_SET_PAGE, sim: null
   }]);
 
 /* 基站条目：ico = 卡片左侧的基站图标（bts4 / bts5，形状即 4G / 5G 的区别），
@@ -1896,30 +2087,74 @@ const NB_TABLES = [
 /* 一块相邻小区面板：标题（右边挂「共 N 个」）+ 固定表头 + 手动滚动的文本；
    这组小区没有读数（离线 / 未插卡 / 已禁用）时走空态，文案按链路状态给 */
 function nbPanel(t, list, emptyText) {
-  return '<section class="panel" style="flex:1">' +
+  const nbCells = vals => vals.map(v => '<span>' + v + '</span>').join('');
+  return '<section class="panel nb-panel" style="flex:1">' +
       '<div class="panel-title"><span>' + t.title + '</span>' +
         '<span class="tag">共 ' + list.length + ' 个</span></div>' +
       (list.length
-        ? '<pre class="roll-head">' + cellLine(t.head, NB_COLS) + '</pre>' +
+        ? '<div class="nb-grid nb-head">' + nbCells(t.head) + '</div>' +
           /* 行数多于一屏时由 .rollview 自己出滚动条（设计稿上是滚轮 / 触摸拖动，
              与串口屏上手指拖动滑动文本控件同构）；不自动滚，所以内容只写一份、不挂动画 */
-          '<div class="rollview"><pre>' +
-            list.map(n => cellLine(t.row(n), NB_COLS)).join('\n') +
-          '</pre></div>'
+          '<div class="rollview">' +
+            list.map(n => '<div class="nb-grid">' + nbCells(t.row(n)) + '</div>').join('') +
+          '</div>'
         : '<div class="empty">' + emptyText + '</div>') +
     '</section>';
 }
 
 /* ============================================================
-   三、页面骨架（12 屏共用的外壳与公共组件）
+   三、页面骨架（13 屏共用的外壳与公共组件）
    ============================================================ */
 /* 工程模式页签栏 → 屏幕 01、02、03
    data-go = 目标页序号 - 1，供开头的「跳转调试台」点击跳转；
    data-mode 标出这是三种工作模式之间的切换：点了先弹二级确认（modeModal），
    确认后才真跳 —— 换模式要重配模组并重新拨号，不能让一次误触就把链路打断 */
-function engNav(active) {
-  return ['直连模式', '聚合模式', '卫星传输'].map((t, i) =>
-      '<span class="tab' + (t === active ? ' on' : '') + '" data-go="' + i + '" data-mode="1">' + t + '</span>').join('');
+/* 自动模式页（屏幕 01）的三种模拟状态（每 10 秒自动轮转一条）：
+   phase 决定页内实际工作模式的显示：
+     probing → 正在探测 SIM4/SIM5，探测期间保持直连模式（实际工作模式仍为直连）；
+     direct → 探测正常，保持 SIM4/SIM5 直连；
+     aggregate → 探测状态不佳，探测结束后切换到 SIM1~SIM5 聚合（聚合模式） */
+const AUTO_TIPS = [
+  { loading: true,  phase: 'probing' },
+  { loading: false, phase: 'direct' },
+  { loading: false, phase: 'aggregate' }
+];
+let autoTipIdx = 0;
+
+/* 切到下一条模拟状态并刷新自动模式页正文（不跳页）；不在自动模式页时不推进 */
+function stepAutoTip() {
+  if (!document.querySelector('.auto-bar')) return;
+  autoTipIdx = (autoTipIdx + 1) % AUTO_TIPS.length;
+  refreshAutoBody();
+}
+
+/* 自动模式页显示期间每 10 秒轮转一条；进入 / 离开自动模式页时在 dbgGo() 里启停 */
+let autoTipTimer = null;
+function syncAutoTipTimer() {
+  const onAutoPage = !!document.querySelector('.auto-bar') &&
+                     !document.body.classList.contains('bg-export');
+  if (onAutoPage) {
+    if (!autoTipTimer) autoTipTimer = setInterval(stepAutoTip, 10000);
+  } else if (autoTipTimer) {
+    clearInterval(autoTipTimer);
+    autoTipTimer = null;
+  }
+}
+
+function engNav(active, opts) {
+  const o = Object.assign({ auto: false }, opts);
+  /* 工程模式各屏（屏幕 01~03、13）在页签栏首位多一枚「自动模式」按钮，
+     与其余三个模式页签互斥：未按下时配色与其它页签一致，按下时走 .auto-mode.on 绿色；
+     data-auto 供调试台识别；自动模式现在有独立页面（屏幕 13），
+     在 01~03 点击并经二级确认后跳到自动模式页 */
+  const auto = o.auto
+    ? '<span class="tab auto-mode' + (active === '自动模式' ? ' on' : '') +
+      '" data-mode="1" data-auto="1">自动模式</span>'
+    : '';
+  const tabPages = [DIRECT_PAGE, AGG_PAGE, SAT_PAGE];
+  const tabs = ['直连模式', '聚合模式', '卫星传输'].map((t, i) =>
+      '<span class="tab' + (t === active ? ' on' : '') + '" data-go="' + tabPages[i] + '" data-mode="1">' + t + '</span>').join('');
+  return auto + tabs;
 }
 
 /* 运维模式页签栏 → 屏幕 05~07（屏幕 04 是入口页，不放页签栏）；
@@ -2099,7 +2334,8 @@ function factoryModal() {
    一行两个等大的「确定 / 取消」，确定蓝实底（按下转黄）、取消灰实底（按下转红）。
    标题栏同样不放右上角的 ✕（与「保存&应用」那枚一致）：
    一行两个按钮已经覆盖了「切 / 不切」两种结果，点遮罩也能收起。
-   一屏只有这一个实例，提示语里的目标模式名在点开时由 modeConfirm() 填 */
+   一屏只有这一个实例，提示语里的目标模式名在点开时由 modeConfirm() 填；
+   已在自动模式页再次点「自动模式」时由 reprobeConfirm() 复用本弹窗，文案改为重新探测确认 */
 function modeModal() {
   return '<div class="modal-mask" data-modal="mode">' +
       '<div class="modal confirm mode btn-uni">' +
@@ -2215,9 +2451,9 @@ function editItemModal() {
 
 /* 屏幕外壳：页眉 + 页签栏 + 内容区 + 底部
    底部三种情况：传 footer 用自定义功能页脚；只传 foot 用提示底栏；都不传则整块不要底部
-   页眉整条只有「工程模式 / 运维模式」两个模式按钮，group 传空串就整条不渲染 ——
-   屏幕 05 是运维模式下的二级页、屏幕 08 整屏独立，都不给模式切换入口
-   （屏幕 08 连通用的页签栏也不要，nav 也传空串；屏幕 05 保留页签栏，
+   页眉整条只有「工程模式 / 运维模式」两个模式按钮；group 传空串就整条不渲染 ——
+   屏幕 06 是运维模式下的二级页、屏幕 09 整屏独立，都不给模式切换入口
+   （屏幕 09 连通用的页签栏也不要，nav 也传空串；屏幕 06 保留页签栏，
      只用来把「当前配的是哪条链路」摆出来） */
 function shell(o) {
   const ops = o.group === '运维模式';
@@ -2254,12 +2490,12 @@ function btsCard(b) {
    单位一律提到表头（信号强度/dBm、实时带宽/Mbps、时延/ms），数值列只留数字，左右两屏口径一致；
    fixed = true（屏幕 02）时数值走固定位宽：带宽 000.00 / 时延 000 / 信号 -000，
    不足位宽处补白并右对齐，使小数点与个位在各行之间锁死 */
-function simPanel(fixed, list) {
+function simPanel(fixed, list, title) {
   const dec = fixed ? 2 : 1;                                  /* 屏幕 02 固定两位小数，屏幕 01 维持原样 */
   const fw = (txt, n) => fixed ? '<em class="fix-fw f' + n + '">' + txt + '</em>' : txt;
   /* 实时带宽的两个数字一律走 6ch 定宽占位（屏幕 01、02 一致）：
      ↑ / ↓ 的箭头与数字的相对位置不随数字位数左右跳动，两行之间也对得齐 */
-  const fwRate = txt => '<em class="fix-fw f6">' + txt + '</em>';
+  const fwRate = txt => '<em class="fix-fw f5">' + txt + '</em>';
   const rows = list.map(s => {
     const st = SIM_STATE[s.state];
     return '<div class="sim-row">' +
@@ -2279,7 +2515,7 @@ function simPanel(fixed, list) {
   }).join('');
 
   return '<section class="panel' + (fixed ? ' sim-agg' : '') + '" style="flex:1">' +
-      '<div class="panel-title"><span>链路状态</span></div>' +
+      '<div class="panel-title"><span>' + (title || '链路状态') + '</span></div>' +
       '<div class="sim-head">' +
         '<span>链路</span><span>运营商</span><span>在线状态</span>' +
         '<span>信号强度/dBm</span><span>实时带宽/Mbps</span><span>时延/ms</span>' +
@@ -2301,7 +2537,7 @@ function btsPanel() {
    四、十个页面（每个函数就是界面上的一个屏幕，序号即页面序号）
    ============================================================ */
 
-/* ========== 屏幕 01 · 工程模式 · 直连模式（首页默认） → renderDirect() ==========
+/* ========== 屏幕 02 · 工程模式 · 直连模式 → renderDirect() ==========
    左：链路状态——直连只认 SIM4 / SIM5 两张卡，故只列这两条链路，
        每行显示 运营商 / 在线状态 / 信号强度 / 实时带宽 / 时延
        （带宽与时延的单位统一写在表头，数值列只留数字）
@@ -2311,14 +2547,14 @@ function btsPanel() {
 function renderDirect() {
   const body =
     '<div class="row" style="flex:1">' +
-      '<div class="col" style="flex:0 0 552px">' + simPanel(false, DIRECT_SIMS) + '</div>' +
+      '<div class="col" style="flex:0 0 586px">' + simPanel(false, DIRECT_SIMS) + '</div>' +
       '<div class="col" style="flex:1">' + btsPanel() + '</div>' +
     '</div>';
-  return shell({ group: '工程模式', nav: engNav('直连模式'), body: body, footer: footBar() });
+  return shell({ group: '工程模式', nav: engNav('直连模式', { auto: true }), body: body, footer: footBar() });
 }
 
-/* ========== 屏幕 02 · 工程模式 · 聚合模式 → renderAgg() ==========
-   与屏幕 01 直连模式同构：左「链路状态」+ 右「基站状态」+ 功能页脚，
+/* ========== 屏幕 03 · 工程模式 · 聚合模式 → renderAgg() ==========
+   与屏幕 02 直连模式同构：左「链路状态」+ 右「基站状态」+ 功能页脚，
    仅在其上方增加一条「聚合链路状态」卡片：连接状态 / 实时上下行速率 / 时延 / 聚合链路数量。
    ============================================================================== */
 function renderAgg() {
@@ -2356,14 +2592,14 @@ function renderAgg() {
 
   const body = aggBar +
     '<div class="row" style="flex:1">' +
-      '<div class="col" style="flex:0 0 552px">' + simPanel(true, SIMS) + '</div>' +
+      '<div class="col" style="flex:0 0 586px">' + simPanel(true, SIMS) + '</div>' +
       '<div class="col" style="flex:1">' + btsPanel() + '</div>' +
     '</div>';
 
-  return shell({ group: '工程模式', nav: engNav('聚合模式'), body: body, footer: footBar() });
+  return shell({ group: '工程模式', nav: engNav('聚合模式', { auto: true }), body: body, footer: footBar() });
 }
 
-/* ========== 屏幕 03 · 工程模式 · 卫星传输 → renderSat() ==========
+/* ========== 屏幕 04 · 工程模式 · 卫星传输 → renderSat() ==========
    左（288px）：卫星状态面板，顶部一枚卫星示意图（替代原环形仪表），
                下方依次是「链路状态」（同一时刻只显示一种：无卫星链路 / 在线 / 离线，
                值域按最长文案预留宽度）、信噪比读数，
@@ -2439,10 +2675,100 @@ function renderSat() {
       '</div>' +
       '<div class="col" style="flex:0 0 288px">' + btsPanel() + '</div>' +
     '</div>';
-  return shell({ group: '工程模式', nav: engNav('卫星传输'), body: body, footer: footBar() });
+  return shell({ group: '工程模式', nav: engNav('卫星传输', { auto: true }), body: body, footer: footBar() });
 }
 
-/* ========== 屏幕 04 · 运维模式 · 首页（设置入口） → renderOpsHome() ==========
+/* ========== 屏幕 01 · 工程模式 · 自动模式（首页默认） → renderAuto() ==========
+   自动模式专用页面（不跳到直连 / 聚合页，实际工作模式在本页内切换显示）：
+     顶部状态栏 .auto-bar：左侧为探测阶段，右侧为「当前实际工作模式」徽标；
+     下方链路状态 + 基站状态随 stage 切换：
+       probing   → 正在探测 SIM4/SIM5 网络状态：探测期间保持直连模式
+                   （当前实际工作模式仍显示直连模式，列表为 SIM4/SIM5 + 时钟刻度 Loading）
+       direct    → 探测结束、SIM4/SIM5 状态正常：左侧显示绿色对勾结果徽章，保持直连
+       aggregate → 探测结束、SIM4/SIM5 状态不佳：左侧显示黄色感叹号结果徽章，切换到聚合模式
+     三态来源 AUTO_TIPS，每 10 秒自动轮转一条，轮转时只刷新本页正文，
+     不重建页签栏 / 页脚 / 弹窗 */
+function autoClockHtml() {
+  let ticks = '';
+  for (let i = 0; i < 24; i++) ticks += '<b style="--i:' + i + '"></b>';
+  return '<span class="auto-clock" aria-hidden="true">' + ticks + '<i></i></span>';
+}
+/* 探测完毕后的结果徽章：直连正常绿色对勾，切换聚合黄色感叹号 */
+function autoResultHtml(phase) {
+  const ok = phase === 'direct';
+  const icon = ok
+    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>'
+    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 5.5v8.5"/><path d="M12 18.5h.01"/></svg>';
+  return '<span class="auto-result ' + (ok ? 'ok' : 'warn') + '" aria-hidden="true">' + icon + '</span>';
+}
+function autoBodyHtml() {
+  const tip = AUTO_TIPS[autoTipIdx];
+  const phase = tip.phase;
+  const on = SIMS.filter(s => s.state === '在线');
+
+  /* 探测过程中保持直连模式：右侧「当前实际工作模式」徽标在 probing 阶段也显示直连模式，
+     探测结束后再按 SIM4/SIM5 状态决定保持直连还是切换到聚合模式 */
+  let mainTone = '', mainText = '', subText = '', pillCls = 'direct', pillText = '直连模式';
+  if (phase === 'direct') {
+    mainTone = ' good';
+    mainText = '探测结束(5分钟)：SIM4/SIM5 网络状态正常';
+    subText  = '仅使用 SIM4 / SIM5 链路（直连模式）';
+  } else if (phase === 'aggregate') {
+    mainTone = ' warn';
+    mainText = '探测结束(5分钟)：SIM4/SIM5 网络状态不佳';
+    subText  = '已启用聚合模式 · 聚合链路 ' + on.length + '/' + SIMS.length + ' 在线';
+    pillCls  = 'aggregate';
+    pillText = '聚合模式';
+  } else {
+    mainText = '正在探测 SIM4 / SIM5 网络状态...';
+    subText  = '探测期间保持直连 · 结束后按 SIM4/SIM5 状态决定是否聚合';
+  }
+
+  const bar =
+    '<section class="auto-bar">' +
+      '<div class="auto-bar-l">' +
+        (tip.loading ? autoClockHtml() : autoResultHtml(phase)) +
+        '<div class="auto-bar-status">' +
+          '<span class="auto-bar-main' + mainTone + '">' + mainText + '</span>' +
+          '<span class="auto-bar-sub">' + subText + '</span>' +
+        '</div>' +
+      '</div>' +
+      '<div class="auto-bar-r">' +
+        '<span class="auto-bar-k">当前实际工作模式</span>' +
+        '<span class="auto-pill ' + pillCls + '">' + pillText + '</span>' +
+      '</div>' +
+    '</section>';
+
+  /* 自动模式页的链路面板标题只保留「链路状态」，不再带 · 后面的链路说明 */
+  const isAgg = phase === 'aggregate';
+  const linkPanel = isAgg
+    ? simPanel(true, SIMS)
+    : simPanel(false, DIRECT_SIMS);
+  return bar +
+    '<div class="row" style="flex:1">' +
+      '<div class="col" style="flex:0 0 586px">' + linkPanel + '</div>' +
+      '<div class="col" style="flex:1">' + btsPanel() + '</div>' +
+    '</div>';
+}
+
+/* 只刷新自动模式页正文（保留页签栏、页脚弹窗）；
+   非自动模式页没有 .auto-bar，直接跳过 */
+function refreshAutoBody() {
+  const bodyEl = dbgScreen.querySelector('.body');
+  if (!bodyEl || !bodyEl.querySelector('.auto-bar')) return;
+  bodyEl.innerHTML = autoBodyHtml();
+}
+
+function renderAuto() {
+  return shell({
+    group: '工程模式',
+    nav: engNav('自动模式', { auto: true }),
+    body: autoBodyHtml(),
+    footer: footBar()
+  });
+}
+
+/* ========== 屏幕 05 · 运维模式 · 首页（设置入口） → renderOpsHome() ==========
    运维模式第一屏，只做入口：不放页签栏（顶部只留「工程模式 / 运维模式」模式切换页眉），
    也不放底部栏，高度全留给入口卡。
    内容区上下两张面板，上面「链路设置」列出 6 条可设置的链路（SIM1~SIM5 + 卫星链路），
@@ -2510,7 +2836,7 @@ function renderOpsHome() {
   return shell({ group: '运维模式', body: body });   /* 不放底部栏，高度全留给两张入口面板 */
 }
 
-/* ========== 屏幕 05 · 运维模式 · SIM 链路详情 → simPage() ==========
+/* ========== 屏幕 06 · 运维模式 · SIM 链路详情 → simPage() ==========
    5 条 SIM 链路的二级页长得一模一样、只是数据不同，所以只画这一屏、不按链路分成多屏。
    看的是哪条链路记在 opsSel（OPS 下标），页面函数只做「取当前链路 + 交给下面的模板渲染」，
    真正的排版在 renderOperator() 里；opsSel 只有一处入口会写：
@@ -2549,7 +2875,7 @@ function renderOperator(op, kb) {
      三排按钮都是「能点的开关」，各自带上写的字段名（见 seg()），点了就地切换 */
   const pwd = '•'.repeat(op.pwd.length);
   const setCard =
-    '<section class="panel" style="flex:0 0 306px;gap:6px">' +
+    '<section class="panel sim-set-panel" style="flex:0 0 306px">' +
       '<div class="panel-title"><span>SIM 参数设置</span></div>' +
       '<div class="field"><span class="k">链路开关</span>' +
         seg([['启用', !op.disabled], ['禁用', op.disabled]], 'disabled') + '</div>' +
@@ -2570,7 +2896,7 @@ function renderOperator(op, kb) {
      锁定开关写的字段就是这条链路的 lte / nr 那组小区（lockLte / lockNr）：
      开启 = 锁上该制式里信号最好的那个小区，关闭 = 把该制式的锁清掉 */
   const lockCard = (title, hint, c, fields, key) =>
-    '<section class="panel" style="flex:1;gap:6px">' +
+    '<section class="panel lock-panel" style="flex:1">' +
       '<div class="panel-title"><span>' + title + '</span>' +
         '<span class="cell-hint">' + hint + '</span></div>' +
       '<div class="field"><span class="k">锁定开关</span>' +
@@ -2589,10 +2915,10 @@ function renderOperator(op, kb) {
   /* 上半屏那行 198px 是按左边「SIM 参数设置」（6 行，最高的那张）定死的，
      剩下的都留给下半屏的相邻小区，本屏不放页脚，底栏那 24px 也一并给了它 */
   const body =
-    '<div class="row" style="flex:0 0 198px">' + setCard +
-      lockCard('锁LTE小区', '锁定后仅驻留该 4G 小区', op.lte.find(n => n.lock),
+    '<div class="row" style="flex:0 0 204px">' + setCard +
+      lockCard('锁LTE小区', '仅驻留该 4G 小区', op.lte.find(n => n.lock),
                [['频点', 'freq'], ['频段', 'band']], 'lockLte') +
-      lockCard('锁5G小区',  '锁定后仅驻留该 5G 小区', op.nr.find(n => n.lock),
+      lockCard('锁5G小区',  '仅驻留该 5G 小区', op.nr.find(n => n.lock),
                [['频点', 'freq'], ['频段', 'band'], ['子载波间隔', 'scs']], 'lockNr') +
     '</div>' +
     '<div class="row" style="flex:1">' + nbRow + '</div>';
@@ -2605,7 +2931,7 @@ function renderOperator(op, kb) {
   }) + (kb ? kbdOverlay(kb) : '');          /* 传了 kb 才叠全键盘（屏幕 12 用） */
 }
 
-/* ========== 屏幕 09 · 运维模式 · 卫星链路设置 → satSettingsPage() ==========
+/* ========== 屏幕 10 · 运维模式 · 卫星链路设置 → satSettingsPage() ==========
    屏幕 04「卫星链路」入口卡的落点（那一屏的 6 张链路卡里，只有卫星这张原来点了没反应）。
    精简版：只有一张「卫星参数设置」卡，4 项可编辑参数 ——
      链路开关（启用 / 禁用）、卫星系统、频段、卫星标识（文本输入框）。
@@ -2643,7 +2969,7 @@ function satSettingsPage() {
   });
 }
 
-/* ========== 屏幕 06~07 · 运维模式 · 基站设置（共用本模板） ==========
+/* ========== 屏幕 07~08 · 运维模式 · 基站设置（共用本模板） ==========
    SCREENS[5] → renderBase(BTS4)  屏幕 06 4G基站
    SCREENS[6] → renderBase(BTS5)  屏幕 07 5G基站
    两屏结构相同，差异只来自传入的 b 数据（改数据见「一、样例数据 → BTS4 / BTS5」）。
@@ -2672,7 +2998,7 @@ function renderBase(b) {
         /* 分隔线以下（UE 那一组只读读数）贴着小区状态那行往下排，
            不往卡片底部撑：这组是监控读数，靠上更顺手，余下的空白留在卡片下方 */
         '<div class="hr"></div>' +
-        '<span class="k muted" style="font-size:11px">UE 个数</span>' +
+        '<span class="k muted">UE 个数</span>' +
         '<div class="kpi"><span class="num" style="color:var(--green)">' + b.ue + '</span><span class="u">个</span></div>' +
         meter(b.ue / b.ueMax, 'var(--green)') +
         '<div class="cell-hint">小区容量 ' + b.ueMax + ' · 负载 ' + (b.ue / b.ueMax * 100).toFixed(0) + '%</div>' +
@@ -2694,7 +3020,7 @@ function renderBase(b) {
   });
 }
 
-/* ========== 屏幕 08 · 系统设置 → renderSettings() ==========
+/* ========== 屏幕 09 · 系统设置 → renderSettings() ==========
    入口：屏幕 01、02 页脚的「系统设置」按钮（data-go 跳转，不弹窗）。
    整屏独立：没有页眉的模式切换、没有工程模式页签栏，底部只有一枚「返回」
    （backFoot()，走 [data-back] 退回进来之前那一屏 —— 本屏是从屏幕 01 / 02 进来的、
@@ -2718,7 +3044,7 @@ function renderSettings() {
   return shell({ group: '', body: body, footer: backFoot() + factoryModal() });
 }
 
-/* ========== 屏幕 10 · 恢复出厂进行中 → renderReset() ==========
+/* ========== 屏幕 11 · 恢复出厂进行中 → renderReset() ==========
    入口：屏幕 08 的「确认恢复」——弹窗关闭后直接进本屏，
    同时向主控下发 FactoryReset（prints + printh ff ff ff）。
    本屏不是交互页：没有页眉/页脚/返回，整屏只显示旋转动画与提示，
@@ -2734,7 +3060,7 @@ function renderReset() {
   return shell({ group: '', body: body, footer: '' });
 }
 
-/* ========== 屏幕 11 · 开机动画 → renderBoot() ==========
+/* ========== 屏幕 12 · 开机动画 → renderBoot() ==========
    上电首屏：先播本屏动画，动画期间屏侧会周期性向主控发 "Booting" 查询是否已开机；
    主控就绪后下发 BootFlag.val=1 与 direct_mode=1 离开本屏（见 docs/018-屏幕.md 第 4 节）。
    本屏不是交互页：没有页眉/页签栏/页脚，整屏只有动画与「启动中」一行字；
@@ -2757,7 +3083,7 @@ function renderBoot() {
   return shell({ group: '', body: body, footer: '' });
 }
 
-/* ========== 屏幕 12 · 全键盘页 → kbdPage() ==========
+/* ========== 屏幕 13 · 全键盘页 → kbdPage() ==========
    屏幕 05「SIM 参数设置」里点 APN / 用户名 / 密码的值框（.inp[data-kbd]）进本屏：
      下 2/3（320px）= QWERTY 英文键盘，上 1/3（160px）= 完全透明的留空，
      直接露出下面正在编辑的 SIM 链路详情页 —— 键盘是覆盖层，不给整屏铺底色。
@@ -2811,19 +3137,21 @@ function kbdOverlay(kb) {
 
   return '<div class="kbd-layer">' +
       '<div class="kbd-top" data-k="cancel">' +          /* 透明区：点空白收起键盘，不改数据 */
-        '<div class="kbd-target">' +
-          '<span class="kbd-label">' + label + '</span>' +
-          '<span class="kbd-value">' + value + '</span>' +
-          '<i class="kbd-caret"></i>' +
-        '</div>' +
-        /* 输入框正下方：常用标点两排，点了直接追加 */
-        '<div class="kbd-punct">' +
-          [',', ';', ':', '/', '?', '!', '+', '=', '(', ')']
-            .map(c => kbdKey(c, c, 'punct')).join('') +
-        '</div>' +
-        '<div class="kbd-punct">' +
-          ['#', '*', '&', '^', '%', '{', '}', '[', ']']
-            .map(c => kbdKey(c, c, 'punct')).join('') +
+        '<div class="kbd-controls">' +
+          '<div class="kbd-target">' +
+            '<span class="kbd-label">' + label + '</span>' +
+            '<span class="kbd-value">' + value + '</span>' +
+            '<i class="kbd-caret"></i>' +
+          '</div>' +
+          /* 输入框正下方：常用标点两排，点了直接追加 */
+          '<div class="kbd-punct">' +
+            [',', ';', ':', '/', '?', '!', '+', '=', '(', ')']
+              .map(c => kbdKey(c, c, 'punct')).join('') +
+          '</div>' +
+          '<div class="kbd-punct">' +
+            ['#', '*', '&', '^', '%', '{', '}', '[', ']']
+              .map(c => kbdKey(c, c, 'punct')).join('') +
+          '</div>' +
         '</div>' +
       '</div>' +
       '<div class="kbd-panel">' + rows + '</div>' +
@@ -2835,32 +3163,33 @@ function kbdPage() {
 }
 
 /* ============================================================
-   五、页面清单（12 屏）
+   五、页面清单（13 屏）
    数组第 N 项 = 页面第 N 屏，渲染顺序即界面上的纵向排列顺序。
    ============================================================ */
 const SCREENS = [
-  /* 屏幕 01 */ { g: '工程模式', n: '直连模式（首页默认）', h: renderDirect },
-  /* 屏幕 02 */ { g: '工程模式', n: '聚合模式',             h: renderAgg },
-  /* 屏幕 03 */ { g: '工程模式', n: '卫星传输',             h: renderSat },
-  /* 屏幕 04 */ { g: '运维模式', n: '首页默认 · 设置入口',  h: renderOpsHome },
-  /* 屏幕 05 */ { g: '运维模式', n: 'SIM 链路详情',         h: simPage },
-  /* 屏幕 06 */ { g: '运维模式', n: '4G基站',               h: () => renderBase(BTS4) },
-  /* 屏幕 07 */ { g: '运维模式', n: '5G基站',               h: () => renderBase(BTS5) },
-  /* 屏幕 08 */ { g: '系统设置', n: '恢复出厂设置',         h: renderSettings },
-  /* 屏幕 09 */ { g: '运维模式', n: '卫星链路设置',         h: satSettingsPage },
-  /* 屏幕 10 */ { g: '系统设置', n: '恢复出厂进行中',       h: renderReset },
-  /* 屏幕 11 */ { g: '开机',     n: '开机动画（上电首屏）', h: renderBoot },
-  /* 屏幕 12 */ { g: '运维模式', n: '全键盘输入（英文）',   h: kbdPage }
+  /* 屏幕 01 */ { g: '工程模式', n: '自动模式（首页默认）', h: renderAuto },
+  /* 屏幕 02 */ { g: '工程模式', n: '直连模式',             h: renderDirect },
+  /* 屏幕 03 */ { g: '工程模式', n: '聚合模式',             h: renderAgg },
+  /* 屏幕 04 */ { g: '工程模式', n: '卫星传输',             h: renderSat },
+  /* 屏幕 05 */ { g: '运维模式', n: '首页默认 · 设置入口',  h: renderOpsHome },
+  /* 屏幕 06 */ { g: '运维模式', n: 'SIM 链路详情',         h: simPage },
+  /* 屏幕 07 */ { g: '运维模式', n: '4G基站',               h: () => renderBase(BTS4) },
+  /* 屏幕 08 */ { g: '运维模式', n: '5G基站',               h: () => renderBase(BTS5) },
+  /* 屏幕 09 */ { g: '系统设置', n: '恢复出厂设置',         h: renderSettings },
+  /* 屏幕 10 */ { g: '运维模式', n: '卫星链路设置',         h: satSettingsPage },
+  /* 屏幕 11 */ { g: '系统设置', n: '恢复出厂进行中',       h: renderReset },
+  /* 屏幕 12 */ { g: '开机',     n: '开机动画（上电首屏）', h: renderBoot },
+  /* 屏幕 13 */ { g: '运维模式', n: '全键盘输入（英文）',   h: kbdPage }
 ];
-/* 屏幕 05 / 09 的下标必须与上面的 SIM_PAGE / SAT_PAGE 一致（屏幕号 - 1） */
+/* 上面屏幕号与前面 AUTO_PAGE / DIRECT_PAGE / AGG_PAGE / SAT_PAGE / OPS_HOME_PAGE /
+   SIM_PAGE / SAT_SET_PAGE / KBD_PAGE 这些下标常量一一对应（屏幕号 - 1） */
 
-/* 「系统设置」页在 SCREENS 中的下标 = 屏幕号 - 1；屏幕 01、02 页脚按钮据此跳转。
-   这里不能再写 SCREENS.length - 1：屏幕 09 / 10 / 11 追加在它后面，系统设置已不是末屏 */
-const SETTINGS_PAGE = 7;
-/* 屏幕 10「恢复出厂进行中」：屏幕 08 确认恢复后跳到这里 */
-const RESET_PAGE = 9;
-/* 屏幕 11「开机动画」：点整屏任意位置跳首页（屏幕 01），见「九、跳转调试台」的派发 */
-const BOOT_PAGE = 10;
+/* 「系统设置」页在 SCREENS 中的下标 = 屏幕号 - 1；屏幕 01~04 页脚按钮据此跳转 */
+const SETTINGS_PAGE = 8;
+/* 屏幕 11「恢复出厂进行中」：屏幕 09 确认恢复后跳到这里 */
+const RESET_PAGE = 10;
+/* 屏幕 12「开机动画」：点整屏任意位置跳首页（屏幕 01 自动模式），见「九、跳转调试台」的派发 */
+const BOOT_PAGE = 11;
 
 /* 顶部页签：一屏一个按钮，点哪个就把「跳转调试台」那块活屏切到哪一屏
    （页签文案与高亮由 buildTabs() 维护，点这里与点右侧「页面清单」是同一个动作） */
@@ -2901,7 +3230,7 @@ document.addEventListener('click', e => {
   });
 });
 
-/* 就地重渲染本屏（屏幕 05 SIM 链路详情 / 屏幕 06、07 基站 / 屏幕 09 卫星链路设置共用）：
+/* 就地重渲染本屏（屏幕 06 SIM 链路详情 / 屏幕 07、08 基站 / 屏幕 10 卫星链路设置共用）：
    只在活屏正显示这一屏时才重建它的内容，数据各用自己那一份
    （屏幕 05 → OPS[opsSel]、屏幕 09 → SAT_SET、屏幕 06、07 → BTS4 / BTS5）。
    换的只是 .screen 内部，弹窗与滚动位置都不动 */
@@ -2931,7 +3260,7 @@ document.addEventListener('click', e => {
   if (segEl.dataset.t === 'sat') {
     if (field === 'disabled') SAT_SET.disabled = value === '禁用';
     else SAT_SET[field] = value;                     /* system / band */
-    refreshPage(SAT_PAGE, satSettingsPage);
+    refreshPage(SAT_SET_PAGE, satSettingsPage);
     return;
   }
 
@@ -3092,7 +3421,7 @@ document.addEventListener('keydown', e => {
    悬浮单位量单位（数值那一层自带铅笔，ownText 只取数字、跳过单位与铅笔）。
    ============================================================ */
 const RULER_SEL = [
-  '.bar-top', '.mode-btn', '.bar-nav', '.tab', '.tab-cur', '.body', '.row', '.col', '.panel', '.panel-title',
+  '.bar-top', '.mode-btn', '.bar-nav', '.tab', '.auto-bar', '.auto-pill', '.tab-cur', '.body', '.row', '.col', '.panel', '.panel-title',
   '.sat-fig', '.kpi', '.kv', '.seg', '.meter', '.cell', '.bars', '.bar-bot', '.m-card', '.m-ico', '.m-txt',
   '.sim-head', '.sim-list', '.sim-row', '.sim-name', '.sim-op', '.sim-state', '.sim-sig',
   '.sim-dbm', '.sim-rate', '.sim-ping', '.fix-fw',
@@ -3113,7 +3442,7 @@ const RULER_SEL = [
 ].join(', ');
 
 const RULER_NAMES = {
-  'screen': '屏幕', 'bar-top': '页眉', 'mode-btn': '模式按钮', 'bar-nav': '页签栏', 'tab': '页签', 'tab-cur': '当前链路', 'body': '内容区',
+  'screen': '屏幕', 'bar-top': '页眉', 'mode-btn': '模式按钮', 'bar-nav': '页签栏', 'tab': '页签', 'auto-bar': '自动模式状态栏', 'auto-pill': '当前工作模式徽标', 'tab-cur': '当前链路', 'body': '内容区',
   'row': '行容器', 'col': '列容器', 'panel': '面板', 'panel-title': '面板标题',
   'kpi': '大数值', 'num': '数值', 'kv': '键值行', 'seg': '选择器',
   'meter': '条形仪表', 'cell': '参数字',
@@ -3239,24 +3568,30 @@ document.getElementById('toggleRuler').onclick = function () {
 };
 
 /* ============================================================
-   八、跳转调试台：把 12 屏装进一块 854×480 活屏，逐屏走一遍真实跳转
+   八、跳转调试台：把 13 屏装进一块 854×480 活屏，逐屏走一遍真实跳转
      （顶部页签与右侧「页面清单」都能直达任意一屏，「跳转记录」按顺序记下每一步）
      屏内可点四类目标（跳转关系与设计稿本身一致，不额外编造）：
-       页眉模式按钮  工程模式 → 屏幕 01（直连模式）、运维模式 → 屏幕 04（设置入口）；
-                      已在聚合 / 卫星传输上时点「工程模式」属于换模式，先弹二级确认
-       入口卡 .set-card  屏幕 04 的设置入口 → 5 张 SIM 卡进屏幕 05（先按卡上的 data-sim
-                      定好屏幕 05 显示哪条链路）、2 张基站卡进屏幕 06 / 07
-       页签栏 .tab   带 data-mode 的是「直连 / 聚合 / 卫星传输」三种工作模式：
-                      点了不直接换屏，先弹二级确认（modeConfirm → modeModal），
-                      点「确定」才跳、点「取消 / ✕ / 遮罩」停在原模式；
+       页眉模式按钮  工程模式 → 屏幕 01（自动模式，首页默认）、运维模式 → 屏幕 05（设置入口）；
+                      已在直连 / 聚合 / 卫星传输（屏幕 02~04）上时点「工程模式」属于切回自动模式，
+                      先弹二级确认
+       入口卡 .set-card  屏幕 05 的设置入口 → 5 张 SIM 卡进屏幕 06（先按卡上的 data-sim
+                      定好屏幕 06 显示哪条链路）、2 张基站卡进屏幕 07 / 08
+       页签栏 .tab   带 data-mode 的是「自动 / 直连 / 聚合 / 卫星传输」四种工作模式：
+                      点了不直接换，先弹二级确认（modeConfirm → modeModal），
+                      点「确定」才生效、点「取消 / ✕ / 遮罩」停在原模式；
+                      自动模式有独立页面（屏幕 01，工程模式 01~04 均有自动模式按钮）：
+                      确认后跳到屏幕 01，页内按探测结果显示当前实际工作模式
+                      （直连 / 聚合），切换实际工作模式时只刷新本页，不跳去直连 / 聚合页；
+                      已在自动模式页时再次点击「自动模式」也先弹二次确认，
+                      确认后重新开始探测（回到探测中并重置 10 秒轮转计时）；
                       带 data-go 的是基站页签与页脚按钮，跳到对应页
-                      （屏幕 06 / 07 各摆自己那一张基站页签 → 本屏，
-                       屏幕 01 / 02 页脚的「系统设置」→ 屏幕 08）；
-                      屏幕 05 页签栏只摆「当前链路」（.tab-cur），它不是按钮，
+                      （屏幕 07 / 08 各摆自己那一张基站页签 → 本屏，
+                       屏幕 01~04 页脚的「系统设置」→ 屏幕 09）；
+                      屏幕 06 页签栏只摆「当前链路」（.tab-cur），它不是按钮，
                       只是把 opsSel 指的那条链路摆出来，点了没反应；
-                      屏幕 06 / 07 页签栏则只有本屏那一张基站页签，不再摆「当前链路」
+                      屏幕 07 / 08 页签栏则只有本屏那一张基站页签，不再摆「当前链路」
        页脚功能按钮  有 data-modal 的打开对应弹窗（点遮罩 / 关闭按钮 / 确认按钮收起），
-                      有 data-back 的退回来源页（屏幕 08 的「返回」）
+                      有 data-back 的退回来源页（屏幕 09 的「返回」）
      右侧「页面清单」可直达任意页，「跳转记录」按发生顺序记下每一步
    ============================================================ */
 const dbgScreen = document.getElementById('dbgScreen');
@@ -3266,7 +3601,7 @@ const dbgLogEl  = document.getElementById('dbgLog');
 let dbgCur = -1, dbgSeq = 0;
 let dbgSettingsFrom = 0;                 /* 活屏里进入系统设置页前的来源页序号，「返回」据此退回 */
 
-/* 活屏可直达的页面 = 设计稿的 12 屏（顶部页签与右侧清单共用这份清单） */
+/* 活屏可直达的页面 = 设计稿的 13 屏（顶部页签与右侧清单共用这份清单） */
 const dbgPages = SCREENS.map(s => ({ g: s.g, n: s.n, h: s.h }));
 
 const dbgNo   = i => String(i + 1).padStart(2, '0');
@@ -3289,12 +3624,14 @@ function dbgLog(text, modal) {
 function dbgGo(i, why) {
   if (i < 0 || i >= dbgPages.length || i === dbgCur) return;
   const from = dbgCur;
+  if (i === AUTO_PAGE && from !== AUTO_PAGE) autoTipIdx = 0;   /* 每次进入自动模式页都从探测中开始演示 */
   dbgCur = i;
   dbgScreen.innerHTML = dbgPages[i].h();
   dbgNow.textContent = dbgName(i);
   markTab(i);
   dbgList.querySelectorAll('.dbg-item').forEach(b => b.classList.toggle('on', +b.dataset.go === i));
   dbgLog((from < 0 ? '起' : dbgNo(from)) + ' → ' + dbgNo(i) + '　' + why);
+  syncAutoTipTimer();
 }
 
 dbgList.innerHTML = dbgPages.map((s, i) =>
@@ -3307,12 +3644,31 @@ dbgLogEl.innerHTML = '<span class="empty">还没有跳转记录</span>';
    「确认切换到 xx 模式吗？」，所以只填一个名字；页签「卫星传输」不带「模式」两字，
    这里补上，免得读成「卫星传输模式」的缺字或「直连模式模式」的重字）。
    目标页存在遮罩的 data-go 上，点「确定」时才真跳（见下面的派发）。
+   自动模式页内再次点击「自动模式」走 reprobeConfirm()：同一枚弹窗，提示语改为
+   「确认重新探测 SIM4 / SIM5 网络状态吗？」，data-action='reprobe'，确认后只重开探测、不跳页。
    返回 false 表示这一屏没挂那枚弹窗，调用处退回直接跳转 */
 function modeConfirm(go, to, why) {
   const mask = dbgScreen.querySelector('.modal-mask[data-modal="mode"]');
   if (!mask) return false;
+  mask.dataset.action = 'go';
   mask.dataset.go = go;
+  mask.querySelector('.modal-title').textContent = '模式切换';
+  mask.querySelector('.confirm-tip').innerHTML = '确认切换到<b class="tip-to"></b>吗？';
   mask.querySelector('.tip-to').textContent = /模式$/.test(to) ? to : to + '模式';
+  mask.classList.add('on');
+  dbgLog(dbgNo(dbgCur) + '　' + why + '打开弹窗', true);
+  return true;
+}
+
+/* 已在自动模式页时再次点击「自动模式」：不跳页，但会重新开始 5 分钟探测，
+   所以同样弹二级确认；确认后回到 probing 态并从 10 秒轮转重新计时 */
+function reprobeConfirm(why) {
+  const mask = dbgScreen.querySelector('.modal-mask[data-modal="mode"]');
+  if (!mask) return false;
+  mask.dataset.action = 'reprobe';
+  mask.dataset.go = '';
+  mask.querySelector('.modal-title').textContent = '重新探测';
+  mask.querySelector('.confirm-tip').innerHTML = '确认重新探测 SIM4 / SIM5 网络状态吗？';
   mask.classList.add('on');
   dbgLog(dbgNo(dbgCur) + '　' + why + '打开弹窗', true);
   return true;
@@ -3333,20 +3689,44 @@ document.querySelector('.dbg').addEventListener('click', e => {
   const mode = e.target.closest('.mode-btn');                  /* 页眉模式按钮：各回各自首屏 */
   if (mode) {
     const t = mode.textContent.trim();
-    /* 页眉的「工程模式」落在直连模式（第 01 屏）：已经在聚合 / 卫星传输（第 02 / 03 屏）上时，
-       这同样是一次模式切换，也要先确认；本来就在直连模式上则只是回首页，不拦 */
-    if (t === '工程模式' && dbgCur > 0 && dbgCur < 3) {
-      if (modeConfirm(0, '直连模式', '页眉「工程模式」')) return;
+    /* 页眉的「工程模式」落在屏幕 01 自动模式（首页默认）：已经在直连 / 聚合 / 卫星传输
+       （屏幕 02~04）上时，这同样是一次模式切换，也要先确认；本来就在自动模式页上则不回退 */
+    if (t === '工程模式' && dbgCur >= DIRECT_PAGE && dbgCur <= SAT_PAGE) {
+      if (modeConfirm(AUTO_PAGE, '自动模式', '页眉「工程模式」')) return;
     }
-    dbgGo(t === '运维模式' ? 3 : 0, '页眉「' + t + '」');
+    dbgGo(t === '运维模式' ? OPS_HOME_PAGE : AUTO_PAGE, '页眉「' + t + '」');
     return;
   }
 
-  /* 工程模式页签栏「直连 / 聚合 / 卫星传输」：换模式先弹二级确认，点「确定」才真换屏 */
+  /* 工程模式页签栏「自动 / 直连 / 聚合 / 卫星传输」：四个模式互斥，同一时刻只有一个 .on。
+     自动模式有独立页面（屏幕 13）：从其它模式切到自动模式同样先弹二级确认，
+     点「确定」后跳到自动模式页；自动模式页内由探测结果切换实际工作模式，不再跳去直连 / 聚合页 */
+  const autoTab = e.target.closest('.tab[data-auto]');
+  if (autoTab) {
+    if (autoTab.classList.contains('on') && dbgCur === AUTO_PAGE) {
+      /* 已经在自动模式：再次点击 = 重新探测 SIM4/SIM5，同样先弹二级确认 */
+      if (reprobeConfirm('页签「自动模式」')) return;
+      autoTipIdx = 0;
+      refreshAutoBody();
+      syncAutoTipTimer();
+      return;
+    }
+    if (modeConfirm(AUTO_PAGE, '自动模式', '页签「自动模式」')) return;
+    dbgGo(AUTO_PAGE, '页签「自动模式」');            /* 兜底：本屏没挂那枚弹窗就直接跳 */
+    return;
+  }
+
+  /* 「直连 / 聚合 / 卫星传输」：换模式先弹二级确认，点「确定」才真换屏 */
   const mTab = e.target.closest('.tab[data-mode]');
   if (mTab) {
     const go = +mTab.dataset.go;
-    if (go === dbgCur) return;                       /* 点的就是当前模式：不确认也不跳 */
+    if (go === dbgCur) {
+      if (!mTab.classList.contains('on')) {
+        dbgScreen.querySelectorAll('.tab[data-mode]').forEach(b => b.classList.toggle('on', b === mTab));
+        dbgLog(dbgNo(dbgCur) + '　页签「' + mTab.textContent.trim() + '」按下（四模式互斥）');
+      }
+      return;
+    }
     const to = mTab.textContent.trim();
     if (modeConfirm(go, to, '页签「' + to + '」')) return;
     dbgGo(go, '页签「' + to + '」');                 /* 兜底：本屏没挂那枚弹窗就直接跳 */
@@ -3354,7 +3734,11 @@ document.querySelector('.dbg').addEventListener('click', e => {
   }
 
   const tab = e.target.closest('.tab');      /* 页签栏右半的 4G / 5G 基站页签 → 屏幕 06 / 07 */
-  if (tab) { dbgGo(+tab.dataset.go, '页签「' + tab.textContent.trim() + '」'); return; }
+  if (tab) {
+    if (tab.dataset.go === undefined) return;     /* 纯展示按钮（如屏幕 01 的「自动模式」）不跳转 */
+    dbgGo(+tab.dataset.go, '页签「' + tab.textContent.trim() + '」');
+    return;
+  }
 
   /* 屏幕 04 入口卡 → 二级页（SIM 卡进 05、基站卡进 06 / 07） */
   const setCard = e.target.closest('.set-card[data-go]');
@@ -3400,13 +3784,21 @@ document.querySelector('.dbg').addEventListener('click', e => {
   if (bbtn) { dbgGo(dbgSettingsFrom, '「' + bbtn.textContent.trim() + '」'); return; }
 
   /* 模式切换弹窗：点「确定」才真换模式；「取消 / ✕ / 点遮罩」由下面的通用遮罩处理收起，
-     停在原模式不动 */
+     停在原模式不动；自动模式的目标页就是屏幕 13 */
   const mOk = e.target.closest('.modal-mask[data-modal="mode"] .cbtn:not(.cancel)');
   if (mOk) {
     const mask = mOk.closest('.modal-mask');
-    const go = +mask.dataset.go;
+    const action = mask.dataset.action || 'go';
     mask.classList.remove('on');
-    dbgGo(go, '确认切换模式');
+    if (action === 'reprobe') {
+      autoTipIdx = 0;
+      refreshAutoBody();
+      if (autoTipTimer) { clearInterval(autoTipTimer); autoTipTimer = null; }
+      syncAutoTipTimer();                            /* 重新探测：10 秒轮转从零计时 */
+      dbgLog(dbgNo(dbgCur) + '　已确认重新探测自动模式', true);
+      return;
+    }
+    dbgGo(+mask.dataset.go, '确认切换模式');
     return;
   }
 
