@@ -1,0 +1,79 @@
+#!/bin/sh
+#
+# 采集器: 设备地理位置(channel: status)
+#
+# 无 GPS 模块时通过 ip-api.com 按出口公网 IP 获取经纬度与地区信息。
+# 遍历本地可用的 SIM/WAN 接口, 使用第一个请求成功的物理链路出口,
+# 禁止使用聚合隧道(omrvpn/stun)等虚拟接口, 避免定位到服务器或隧道出口位置。
+# 输出平铺字段, 随 mrs/<SN>/status 心跳上报。
+
+# channel: status
+
+API_URL="http://ip-api.com/json/?fields=status,message,country,regionName,city,lat,lon,query,isp"
+
+escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# 部分 SIM 接口在拔卡/未注网后 netifd 仍会残留 up 与旧 IP, tracker 明确不可用时跳过
+sim_ready() {
+	tracker="/tmp/tracker-sim/$1"
+	[ -f "$tracker/realtime_net_status" ] || return 0
+	net_state=$(cat "$tracker/realtime_net_status" 2>/dev/null)
+	[ -n "$net_state" ] || return 0
+	[ "$(printf '%s' "$net_state" | jsonfilter -e '@.status' 2>/dev/null)" = "ok" ]
+}
+
+interfaces=$(ubus call network.interface dump 2>/dev/null | \
+	jsonfilter -e '@.interface[*].interface' 2>/dev/null)
+if [ -z "$interfaces" ]; then
+	interfaces=$(uci -q show network 2>/dev/null | \
+		sed -n 's/^network\.\(wan[0-9]*\|sim[0-9]*\)=interface$/\1/p')
+fi
+
+for iface in $interfaces; do
+	case "$iface" in
+		wan|wan[0-9]*|sim|sim[0-9]*) ;;
+		*) continue ;;
+	esac
+	case "$iface" in
+		sim*) sim_ready "$iface" || continue ;;
+	esac
+
+	status=$(ubus call "network.interface.$iface" status 2>/dev/null)
+	[ -n "$status" ] || continue
+	[ "$(printf '%s' "$status" | jsonfilter -e '@.up' 2>/dev/null)" = "true" ] || continue
+	dev=$(printf '%s' "$status" | jsonfilter -e '@.l3_device' 2>/dev/null)
+	[ -n "$dev" ] || dev=$(uci -q get "network.$iface.device" 2>/dev/null)
+	ip=$(printf '%s' "$status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+	[ -n "$ip" ] || ip=$(uci -q get "network.$iface.ipaddr" 2>/dev/null)
+	ip=${ip%%/*}
+	[ -n "$dev" ] && [ -n "$ip" ] || continue
+	[ -e "/sys/class/net/$dev" ] || continue
+
+	# 强制指定出口网卡, 保证公网 IP 与 SIM/WAN 链路一致
+	resp=$(curl -4 -s --connect-timeout 1 --max-time 2 --interface "$dev" "$API_URL" 2>/dev/null)
+	[ -n "$resp" ] || continue
+	[ "$(printf '%s' "$resp" | jsonfilter -e '@.status' 2>/dev/null)" = "success" ] || continue
+
+	lat=$(printf '%s' "$resp" | jsonfilter -e '@.lat' 2>/dev/null)
+	lon=$(printf '%s' "$resp" | jsonfilter -e '@.lon' 2>/dev/null)
+	case "$lat" in ''|*[!0-9.-]*) continue ;; esac
+	case "$lon" in ''|*[!0-9.-]*) continue ;; esac
+	awk -v lat="$lat" -v lon="$lon" \
+		'BEGIN { exit !(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) }' || continue
+
+	country=$(printf '%s' "$resp" | jsonfilter -e '@.country' 2>/dev/null)
+	region=$(printf '%s' "$resp" | jsonfilter -e '@.regionName' 2>/dev/null)
+	city=$(printf '%s' "$resp" | jsonfilter -e '@.city' 2>/dev/null)
+	isp=$(printf '%s' "$resp" | jsonfilter -e '@.isp' 2>/dev/null)
+	query=$(printf '%s' "$resp" | jsonfilter -e '@.query' 2>/dev/null)
+
+	printf '{"latitude":%s,"longitude":%s,"location_country":"%s","location_region":"%s","location_city":"%s","location_isp":"%s","location_ip":"%s","location_iface":"%s","location_link":"%s"}\n' \
+		"$lat" "$lon" \
+		"$(escape "$country")" "$(escape "$region")" "$(escape "$city")" \
+		"$(escape "$isp")" "$(escape "$query")" \
+		"$(escape "$dev")" "$(escape "$iface")"
+	exit 0
+done
+exit 0
