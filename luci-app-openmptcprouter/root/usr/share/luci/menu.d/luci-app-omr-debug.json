@@ -1,0 +1,13 @@
+{
+	"admin/debug": {
+		"title": "调试",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "omr-debug/debug"
+		},
+		"depends": {
+			"acl": [ "luci-app-omr-debug" ]
+		}
+	}
+}

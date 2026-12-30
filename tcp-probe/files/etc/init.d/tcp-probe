@@ -1,0 +1,51 @@
+#!/bin/sh /etc/rc.common
+# tcp-probe 客户端服务
+
+START=99
+USE_PROCD=1
+PROG=/usr/sbin/tcp-probe
+GEN=/usr/share/tcp-probe/gen-config.sh
+CONF_FILE=/var/etc/tcp-probe.conf
+
+# 每次开机默认关闭调试：仅重置开关为 0，不拉起 tcp-probe 进程；
+# 需要用户在 OUI「调试」页面点击「启用调试」后手动开启。
+boot() {
+	uci -q set tcp-probe.config.enable='0'
+	uci -q commit tcp-probe
+	return 0
+}
+
+start_service() {
+	local enable
+
+	enable=$(uci -q get tcp-probe.config.enable)
+	[ "$enable" = "0" ] && return 0
+
+	mkdir -p /var/run/tcp-probe /var/etc
+	"$GEN" "$CONF_FILE" || {
+		logger -t tcp-probe "generate $CONF_FILE failed"
+		return 1
+	}
+
+	procd_open_instance
+	procd_set_param command "$PROG" -c "$CONF_FILE"
+	procd_set_param file "$CONF_FILE"
+	procd_set_param respawn
+	procd_set_param limits nofile="4096 4096"
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	"$GEN" "$CONF_FILE" --cleanup >/dev/null 2>&1
+	rm -f "$CONF_FILE"
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger tcp-probe
+}

@@ -1,0 +1,37 @@
+#!/bin/sh
+#
+# 采集器: tcp-probe 链路探测状态(channel: links, kind: probe)
+#
+# 数据来源: /var/run/tcp-probe/status.jsonl
+#   由 tcp-probe 客户端守护进程每秒原子写入，每行一个链路对象(含 name 字段)。
+# 输出: 原样透传未过期的行，由 mqtt-client 发布到 mrs/<SN>/status/probe/<name>。
+
+# channel: links
+# kind: probe
+
+STATUS_FILE=/var/run/tcp-probe/status.jsonl
+STALE_SECONDS=15
+
+[ -f "$STATUS_FILE" ] || exit 0
+
+now=$(date +%s)
+while IFS= read -r line; do
+	case "$line" in
+		'{'*'}') ;;
+		*) continue ;;
+	esac
+	# 行尾格式固定为 ,"ts":<epoch>}，纯 shell 提取，避免逐行 fork
+	case "$line" in
+		*'"ts":'*'}')
+			ts=${line##*'"ts":'}
+			ts=${ts%\}}
+			;;
+		*) continue ;;
+	esac
+	case "$ts" in
+		''|*[!0-9]*) continue ;;
+	esac
+	[ $((now - ts)) -le "$STALE_SECONDS" ] || continue
+	printf '%s\n' "$line"
+done < "$STATUS_FILE"
+exit 0

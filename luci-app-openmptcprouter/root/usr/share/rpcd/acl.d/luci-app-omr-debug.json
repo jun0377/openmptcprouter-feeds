@@ -1,0 +1,11 @@
+{
+	"luci-app-omr-debug": {
+		"description": "OpenMPTCProuter link probe debug page",
+		"read": {
+			"ubus": {
+				"omr-debug": [ "status", "history" ]
+			},
+			"uci": [ "tcp-probe" ]
+		}
+	}
+}

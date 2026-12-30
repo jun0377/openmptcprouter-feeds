@@ -1,0 +1,31 @@
+config tcp-probe 'config'
+	# 探测功能开关（1 开启 / 0 关闭）；每次开机默认关闭，需在 OUI「调试」页面手动启用
+	option enable '0'
+	# 服务端 tcp-probe 监听端口
+	option port '65501'
+	# 设备序列号，留空时读取 openmptcprouter.settings.serial
+	option sn ''
+	# 心跳周期与单次应答超时（毫秒）
+	option heartbeat_ms '1000'
+	option reply_timeout_ms '1000'
+	option connect_timeout_ms '1500'
+	# 连续失败/成功次数阈值
+	option failure_tries '3'
+	option recovery_tries '3'
+	# 质量阈值（毫秒 / 百分比）
+	option failure_latency_ms '1000'
+	option recovery_latency_ms '500'
+	option failure_loss_pct '40'
+	option recovery_loss_pct '10'
+	# 状态输出文件（JSONL，每链路一行）
+	option status_file '/var/run/tcp-probe/status.jsonl'
+	# 历史采样数据库目录（每个链路一个 <link>.db 文件）
+	option db_dir '/opt/db/tcp-probe'
+	# 采样频率：采样间隔（毫秒）
+	option sample_interval_ms '1000'
+	# 每个链路数据库保存的采样点个数上限（默认 3600 × 1s = 最近 1 小时）
+	option sample_max '3600'
+	# 显式指定服务器（IP 或域名，可多行 list）；留空时读取 /etc/config/openmptcprouter 的 server 配置
+	# list servers '1.2.3.4'
+	# 显式指定被测链路接口；留空时自动发现除 lan/loopback/VPN overlay 之外的接口
+	# list interfaces 'wan1' 'wan2'

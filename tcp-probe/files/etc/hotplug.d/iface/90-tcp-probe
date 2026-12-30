@@ -1,0 +1,14 @@
+#!/bin/sh
+# 仅在 tcp-probe 已经运行时，链路接口状态/IP 变化后重建探测连接
+# （未手工启动时不动作，不做隐式开机自启动）
+
+[ -x /etc/init.d/tcp-probe ] || exit 0
+pidof tcp-probe >/dev/null 2>&1 || exit 0
+
+case "$ACTION" in
+	ifup|ifdown|ifupdate) ;;
+	*) exit 0 ;;
+esac
+
+/etc/init.d/tcp-probe reload >/dev/null 2>&1
+exit 0

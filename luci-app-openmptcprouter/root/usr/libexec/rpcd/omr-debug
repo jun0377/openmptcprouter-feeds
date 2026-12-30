@@ -1,0 +1,67 @@
+#!/bin/sh
+# rpcd plugin: 向 LuCI「调试」页面提供 tcp-probe 实时状态与历史采样
+# ubus 调用示例:
+#   ubus call omr-debug status
+#   ubus call omr-debug history '{"link":"wan1","limit":600}'
+
+STATUS_FILE=/var/run/tcp-probe/status.jsonl
+DB_DIR=/opt/db/tcp-probe
+
+case "$1" in
+list)
+	echo '{ "status": {}, "history": {} }'
+	;;
+call)
+	case "$2" in
+	status)
+		cat >/dev/null 2>&1
+		printf '{"updated":%s,"probes":[' "$(date +%s)"
+		if [ -f "$STATUS_FILE" ]; then
+			first=1
+			while IFS= read -r line; do
+				case "$line" in
+					'{'*'}') ;;
+					*) continue ;;
+				esac
+				[ "$first" = "1" ] || printf ','
+				printf '%s' "$line"
+				first=0
+			done < "$STATUS_FILE"
+		fi
+		printf ']}\n'
+		;;
+	history)
+		input=$(cat)
+		link=$(printf '%s' "$input" | jsonfilter -e '@.link' 2>/dev/null)
+		limit=$(printf '%s' "$input" | jsonfilter -e '@.limit' 2>/dev/null)
+		case "$link" in
+			''|*[!A-Za-z0-9_-]*)
+				echo '{"error":"invalid link","samples":[]}'
+				exit 0
+				;;
+		esac
+		case "$limit" in
+			''|*[!0-9]*) limit=600 ;;
+		esac
+		[ "$limit" -lt 1 ] && limit=1
+		[ "$limit" -gt 5000 ] && limit=5000
+		db="$DB_DIR/$link.db"
+		printf '{"link":"%s","samples":' "$link"
+		if [ -f "$db" ]; then
+			out=$(sqlite3 -json "$db" "SELECT ts,state,rtt_ms,rtt_ewma_ms,jitter_ms,loss_pct,retrans,unacked,rto_ms,connect_ms,server FROM samples ORDER BY id DESC LIMIT $limit;" 2>/dev/null)
+			[ -z "$out" ] && out='[]'
+			printf '%s' "$out"
+		else
+			printf '[]'
+		fi
+		printf '}'
+		;;
+	*)
+		exit 2
+		;;
+	esac
+	;;
+*)
+	exit 1
+	;;
+esac
