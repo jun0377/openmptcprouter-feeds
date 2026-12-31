@@ -5,6 +5,7 @@ START=99
 USE_PROCD=1
 PROG=/usr/sbin/tcp-probe
 GEN=/usr/share/tcp-probe/gen-config.sh
+DEFAULT_GEN=/usr/share/tcp-probe/gen-default-config.sh
 CONF_FILE=/var/etc/tcp-probe.conf
 
 # 每次开机默认关闭调试：仅重置开关为 0，不拉起 tcp-probe 进程；
@@ -12,6 +13,7 @@ CONF_FILE=/var/etc/tcp-probe.conf
 boot() {
 	uci -q set tcp-probe.config.enable='0'
 	uci -q commit tcp-probe
+	[ -x "$DEFAULT_GEN" ] && "$DEFAULT_GEN" >/dev/null 2>&1
 	return 0
 }
 
@@ -21,6 +23,7 @@ start_service() {
 	enable=$(uci -q get tcp-probe.config.enable)
 	[ "$enable" = "0" ] && return 0
 
+	[ -x "$DEFAULT_GEN" ] && "$DEFAULT_GEN" >/dev/null 2>&1
 	mkdir -p /var/run/tcp-probe /var/etc
 	"$GEN" "$CONF_FILE" || {
 		logger -t tcp-probe "generate $CONF_FILE failed"

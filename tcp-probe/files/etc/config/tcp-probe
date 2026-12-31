@@ -27,5 +27,6 @@ config tcp-probe 'config'
 	option sample_max '3600'
 	# 显式指定服务器（IP 或域名，可多行 list）；留空时读取 /etc/config/openmptcprouter 的 server 配置
 	# list servers '1.2.3.4'
-	# 显式指定被测链路接口；留空时自动发现除 lan/loopback/VPN overlay 之外的接口
-	# list interfaces 'wan1' 'wan2'
+	# 被测链路接口列表（由 /usr/share/tcp-probe/gen-default-config.sh 根据 /etc/config/network 自动生成）
+	# 匹配 simx/SIMx/Simx/WANx/Wanx/wanx 格式命名的接口；聚合隧道 omrvpn 单独保留
+	# list interfaces 'sim1' 'sim2' 'wan1'

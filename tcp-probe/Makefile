@@ -46,6 +46,7 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/$(PKG_NAME) $(1)/usr/sbin/$(PKG_NAME)
 	$(INSTALL_DIR) $(1)/usr/share/tcp-probe
 	$(INSTALL_BIN) ./files/usr/share/tcp-probe/gen-config.sh $(1)/usr/share/tcp-probe/gen-config.sh
+	$(INSTALL_BIN) ./files/usr/share/tcp-probe/gen-default-config.sh $(1)/usr/share/tcp-probe/gen-default-config.sh
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/$(PKG_NAME) $(1)/etc/init.d/$(PKG_NAME)
 	$(INSTALL_DIR) $(1)/etc/config
