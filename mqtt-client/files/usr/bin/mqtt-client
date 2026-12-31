@@ -18,6 +18,9 @@
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
+# 运行时文件统一存放目录(tmpfs), 不存在则创建
+mkdir -p /var/run/mqtt 2>/dev/null
+
 TAG=mqtt-client
 TOPIC_PREFIX=mrs
 # 超过该秒数的指令不再执行, 与服务器 COMMAND_TIMEOUT 保持一致
@@ -26,15 +29,10 @@ CMD_MAX_AGE=30
 LOG_FILE=/var/log/mqtt.log
 LOG_FILE_OLD=/var/log/mqtt.log.1
 LOG_MAX_BYTES=1048576
-# 运行状态(键值对), 供管理界面读取
-STATE_FILE=/tmp/mqtt-client.state
-# 采集器目录与高频指标 spool 文件
+# 采集器目录
 COLLECTORS_DIR=/usr/lib/mqtt-client/collectors.d
-METRICS_SPOOL=/tmp/mqtt-client.metrics
 # 指令动作目录: 每个可执行脚本对应一个 action, 由 handle_command 分发
 ACTIONS_DIR=/usr/lib/mqtt-client/actions.d
-# 已处理指令 ID 的环形记录, 用于 QoS1 重投去重
-CMD_DEDUP_FILE=/tmp/mqtt-client.cmdid
 # 服务器控制指令历史数据库(持久分区); 由 UCI mqtt-client.mqtt.cmd_db 覆盖, 置空关闭
 CMD_DB_DEFAULT=/opt/db/mqtt-commands.db
 # 命令历史保留条数与单条参数最大字节数
@@ -63,9 +61,9 @@ log() {
 	printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
 }
 
-# 写运行状态到 /tmp, 供管理界面读取
+# 写运行状态到 /var/run/mqtt, 供管理界面读取
 write_state() {
-	local state=$1 last_ok=${2:-0} reporting=${3:-1} tmp="${STATE_FILE}.$$"
+	local state=$1 last_ok=${2:-0} reporting=${3:-1} tmp="/var/run/mqtt/mqtt-client.state.$$"
 
 	{
 		printf 'state=%s\n' "$state"
@@ -73,7 +71,7 @@ write_state() {
 		printf 'last_ts=%s\n' "$(date +%s)"
 		printf 'reporting=%s\n' "$reporting"
 		printf 'broker=%s:%s\n' "$HOST" "$PORT"
-	} > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATE_FILE" 2>/dev/null
+	} > "$tmp" 2>/dev/null && mv -f "$tmp" /var/run/mqtt/mqtt-client.state 2>/dev/null
 }
 
 # 根据 mosquitto_pub 的错误输出归类失败原因
@@ -446,7 +444,7 @@ pre() {
 	# CA 证书: base64 解码后与本地比较, 不同才原子替换
 	ca_b64=$(printf '%s' "$cfg" | jsonfilter -q -e '@.mqtt.ca_cert')
 	if [ -n "$ca_b64" ]; then
-		tmp=$(mktemp 2>/dev/null) || tmp="/tmp/mqtt-ca.$$"
+		tmp=$(mktemp -p /var/run/mqtt 2>/dev/null) || tmp="/var/run/mqtt/mqtt-ca.$$"
 		if printf '%s' "$ca_b64" | base64 -d > "$tmp" 2>/dev/null && grep -q 'BEGIN CERTIFICATE' "$tmp"; then
 			if ! cmp -s "$tmp" "$CA_CERT"; then
 				mkdir -p "${CA_CERT%/*}"
@@ -710,7 +708,7 @@ publish_settings() {
 		esac
 
 		topic="$TOPIC_PREFIX/$SN/settings/$kind/$name"
-		cache="/tmp/mqtt-client.settings.${kind}.${name}.md5"
+		cache="/var/run/mqtt/mqtt-client.settings.${kind}.${name}.md5"
 		digest=$(printf '%s' "$line" | md5sum 2>/dev/null | cut -d' ' -f1)
 		if [ -n "$digest" ] && [ "$digest" = "$(cat "$cache" 2>/dev/null)" ]; then
 			# 该实体内容没变, retained 里已是同一份配置, 不再重复上报
@@ -806,15 +804,15 @@ handle_command() {
 	esac
 
 	# QoS1 可能重投, 同一条指令只执行一次; 重复指令仍写入日志和控制历史
-	if grep -qxF "$cmd_id" "$CMD_DEDUP_FILE" 2>/dev/null; then
+	if grep -qxF "$cmd_id" /var/run/mqtt/mqtt-client.cmdid 2>/dev/null; then
 		log "duplicate command $cmd_id ignored"
 		DUP_SEQ=$((DUP_SEQ + 1))
 		record_command "$cmd_id" "received_dup_$(date +%s)_$$_${DUP_SEQ}" "$action" "$params" "duplicate" "" ""
 		return 0
 	fi
-	printf '%s\n' "$cmd_id" >> "$CMD_DEDUP_FILE"
-	tail -n 64 "$CMD_DEDUP_FILE" > "${CMD_DEDUP_FILE}.tmp" 2>/dev/null && \
-		mv -f "${CMD_DEDUP_FILE}.tmp" "$CMD_DEDUP_FILE"
+	printf '%s\n' "$cmd_id" >> /var/run/mqtt/mqtt-client.cmdid
+	tail -n 64 /var/run/mqtt/mqtt-client.cmdid > /var/run/mqtt/mqtt-client.cmdid.tmp 2>/dev/null && \
+		mv -f /var/run/mqtt/mqtt-client.cmdid.tmp /var/run/mqtt/mqtt-client.cmdid
 
 	# 收到指令立即记一条, 执行结束再记一条(只带结果与耗时)
 	recv_ms=$(awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null)
@@ -981,7 +979,7 @@ metrics_scheduler() {
 	start_epoch=$(date +%s)
 	limit=$((METRICS_SPOOL_KB * 1024))
 	fails=0
-	: > "$METRICS_SPOOL"
+	: > /var/run/mqtt/mqtt-client.metrics
 
 	while :; do
 		tick=$((tick + 1))
@@ -1001,7 +999,7 @@ metrics_scheduler() {
 				if [ -n "$frag" ] && printf '%s' "$frag" | jsonfilter -e '@' >/dev/null 2>&1; then
 					line=$(printf '{"ts":%s,"type":"%s","data":%s}' \
 						"$((start_epoch + tick))" "$(basename "$path")" "$frag")
-					printf '%s\n' "$line" >> "$METRICS_SPOOL"
+					printf '%s\n' "$line" >> /var/run/mqtt/mqtt-client.metrics
 				else
 					fails=$((fails + 1))
 					[ $((fails % 60)) -eq 1 ] && \
@@ -1012,13 +1010,13 @@ $METRICS_LIST
 EOF
 		fi
 
-		size=$(wc -c < "$METRICS_SPOOL" 2>/dev/null)
+		size=$(wc -c < /var/run/mqtt/mqtt-client.metrics 2>/dev/null)
 		size=${size##* }
 		case "$size" in
 			''|*[!0-9]*) size=0 ;;
 		esac
 		if [ "$size" -gt "$limit" ]; then
-			: > "$METRICS_SPOOL"
+			: > /var/run/mqtt/mqtt-client.metrics
 			log "metrics: spool exceeded ${METRICS_SPOOL_KB}KB, truncated"
 		fi
 		sleep 1
@@ -1028,16 +1026,16 @@ EOF
 # 常连接发布 metrics: tail -F spool | mosquitto_pub -l, 退出后清空 spool 并重启
 metrics_publisher() {
 	while :; do
-		: > "$METRICS_SPOOL"
+		: > /var/run/mqtt/mqtt-client.metrics
 		if [ "$TLS" -eq 1 ]; then
-			tail -F "$METRICS_SPOOL" 2>/dev/null | mosquitto_pub \
+			tail -F /var/run/mqtt/mqtt-client.metrics 2>/dev/null | mosquitto_pub \
 				-h "$HOST" -p "$PORT" \
 				--cafile "$CA_CERT" --tls-version "$TLS_VERSION" \
 				-u "$USERNAME" -P "$PASSWORD" \
 				-i "$SN-metrics" -q 0 -k "$KEEPALIVE" \
 				-t "$TOPIC_PREFIX/$SN/metrics" -l
 		else
-			tail -F "$METRICS_SPOOL" 2>/dev/null | mosquitto_pub \
+			tail -F /var/run/mqtt/mqtt-client.metrics 2>/dev/null | mosquitto_pub \
 				-h "$HOST" -p "$PORT" \
 				-u "$USERNAME" -P "$PASSWORD" \
 				-i "$SN-metrics" -q 0 -k "$KEEPALIVE" \
@@ -1060,7 +1058,7 @@ kill_metrics_children() {
 			*mosquitto_pub*"-i ${SN}-metrics"*)
 				kill "$pid" 2>/dev/null
 				;;
-			*"tail -F ${METRICS_SPOOL}"*)
+			*"tail -F /var/run/mqtt/mqtt-client.metrics"*)
 				kill "$pid" 2>/dev/null
 				;;
 		esac
@@ -1076,7 +1074,7 @@ kill_children() {
 	[ -n "$PUB_PID" ] && kill "$PUB_PID" 2>/dev/null
 	kill_subscriber
 	kill_metrics_children
-	rm -f "$METRICS_SPOOL"
+	rm -f /var/run/mqtt/mqtt-client.metrics
 }
 
 # 前台订阅 cmd 主题, 注册离线遗嘱并逐条处理收到的指令
@@ -1175,7 +1173,7 @@ run() {
 	# 配置类数据 retained, 内容未变时 publish_settings 内部会跳过;
 	# 进程启动视为一次"重新同步": 清掉指纹缓存, 强制完整上报一轮,
 	# 避免 broker 丢失 retained 或客户端升级后服务端一直缺配置
-	rm -f /tmp/mqtt-client.settings.*.md5
+	rm -f /var/run/mqtt/mqtt-client.settings.*.md5
 	publish_settings &
 	SETTINGS_PID=$!
 

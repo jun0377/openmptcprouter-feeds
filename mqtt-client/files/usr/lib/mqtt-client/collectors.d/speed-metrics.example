@@ -15,7 +15,7 @@
 # interval: 1
 # stateful: 1
 
-STATE=/tmp/mqtt-client.speed.state
+STATE=/var/run/mqtt/mqtt-client.speed.state
 
 # 汇总除 lo 外所有接口的累计收发字节数
 set -- $(awk -F'[: ]+' '$1 != "lo" && NF >= 11 { rx += $2; tx += $10 } END { print rx + 0, tx + 0 }' /proc/net/dev 2>/dev/null)
