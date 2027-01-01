@@ -63,14 +63,19 @@ log() {
 
 # 写运行状态到 /var/run/mqtt, 供管理界面读取
 write_state() {
-	local state=$1 last_ok=${2:-0} reporting=${3:-1} tmp="/var/run/mqtt/mqtt-client.state.$$"
+	local state=$1 last_ok=${2:-0} reporting=${3:-1} reason=${4:-} tmp="/var/run/mqtt/mqtt-client.state.$$"
 
+	# 配置类致命原因(如服务器公网IP未设置)优先于普通连接失败原因
+	if [ "$state" != "connected" ] && [ -s /var/run/mqtt/mqtt-client.config_reason ]; then
+		reason=$(cat /var/run/mqtt/mqtt-client.config_reason 2>/dev/null)
+	fi
 	{
 		printf 'state=%s\n' "$state"
 		printf 'last_ok=%s\n' "$last_ok"
 		printf 'last_ts=%s\n' "$(date +%s)"
 		printf 'reporting=%s\n' "$reporting"
 		printf 'broker=%s:%s\n' "$HOST" "$PORT"
+		printf 'reason=%s\n' "$reason"
 	} > "$tmp" 2>/dev/null && mv -f "$tmp" /var/run/mqtt/mqtt-client.state 2>/dev/null
 }
 
@@ -79,7 +84,20 @@ classify_error() {
 	case "$PUB_ERR" in
 		*"not authori"*) echo auth_failed ;;
 		*certificate*|*Certificate*|*"TLS"*|*"SSL"*) echo cert_error ;;
-		*"Lookup"*|*"resolve"*|*"refused"*|*"timed out"*|*"No route"*|*"unreachable"*) echo unreachable ;;
+		*"Lookup"*|*"resolve"*|*"refused"*|*"timed out"*|*"timeout"*|*"No route"*|*"unreachable"*) echo unreachable ;;
+		*) echo failed ;;
+	esac
+}
+
+# 提取简短失败原因码, 写入状态文件供管理界面展示
+classify_reason() {
+	case "$PUB_ERR" in
+		*"not authori"*) echo auth ;;
+		*certificate*|*Certificate*|*"TLS"*|*"SSL"*) echo cert ;;
+		*"Lookup"*|*"resolve"*|*"Name or service"*) echo dns ;;
+		*"refused"*) echo refused ;;
+		*"timed out"*|*"timeout"*) echo timeout ;;
+		*"No route"*|*"unreachable"*) echo no_route ;;
 		*) echo failed ;;
 	esac
 }
@@ -461,6 +479,13 @@ pre() {
 
 	# 账号/密码/端口/TLS: 有变化才提交 UCI
 	new_host=$(printf '%s' "$cfg" | jsonfilter -q -e '@.mqtt.host')
+	if [ -z "$new_host" ]; then
+		log "bootstrap: server publicIp is not configured"
+		mkdir -p /var/run/mqtt
+		printf 'server_public_ip_unset\n' > /var/run/mqtt/mqtt-client.config_reason
+	else
+		rm -f /var/run/mqtt/mqtt-client.config_reason
+	fi
 	new_user=$(printf '%s' "$cfg" | jsonfilter -q -e '@.mqtt.username')
 	new_pass=$(printf '%s' "$cfg" | jsonfilter -q -e '@.mqtt.password')
 	new_port=$(printf '%s' "$cfg" | jsonfilter -q -e '@.mqtt.port')
@@ -746,6 +771,10 @@ publish() {
 	fi
 	rc=$?
 
+	# timeout 命令杀掉 mosquitto_pub 时 stderr 为空, 补一个超时标记供状态归类
+	if [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ]; then
+		[ -n "$err" ] || err="timeout"
+	fi
 	PUB_ERR=$err
 	return $rc
 }
@@ -916,7 +945,7 @@ handle_command() {
 
 # 按周期上报 status; 关闭上报时只发最小存活报文, 保持指令通道
 heartbeat_loop() {
-	local count=0 refresh_every linked=0 link_state enabled interval rep payload fields
+	local count=0 refresh_every linked=0 link_state link_reason enabled interval rep payload fields
 
 	while :; do
 		# 每轮重新读取上报开关与间隔, 修改后无需重启服务
@@ -949,12 +978,16 @@ heartbeat_loop() {
 			fi
 		else
 			link_state=$(classify_error)
-			has_default_route || link_state=no_network
+			link_reason=$(classify_reason)
+			if ! has_default_route; then
+				link_state=no_network
+				link_reason=no_route
+			fi
 			if [ "$linked" -eq 1 ]; then
 				log "mqtt connection lost: $link_state"
 			fi
 			linked=0
-			write_state "$link_state" 0 "$rep"
+			write_state "$link_state" 0 "$rep" "$link_reason"
 			log "publish failed ($link_state)"
 		fi
 
@@ -1140,6 +1173,16 @@ run() {
 			write_state config_wait 0 0
 			pre
 			load_config
+			# 服务器未配置 publicIp 时无法得到 broker 地址, 保持失败状态并重试
+			if [ -s /var/run/mqtt/mqtt-client.config_reason ]; then
+				write_state failed 0 0
+				retries=$((retries + 1))
+				if [ "$retries" -eq 1 ] || [ $((retries % 30)) -eq 0 ]; then
+					log "bootstrap: waiting for server publicIp configuration"
+				fi
+				sleep 10
+				continue
+			fi
 			if [ -n "$PASSWORD" ] && { [ "$TLS" -ne 1 ] || [ -f "$CA_CERT" ]; }; then
 				break
 			fi
