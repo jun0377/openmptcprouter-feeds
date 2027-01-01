@@ -1,0 +1,964 @@
+#!/bin/sh
+#
+# bootmode: 开机探测 SIM4/SIM5 链路质量，并决定保持负载均衡或切换聚合模式
+#
+# 探测流程:
+#   1. 冷启动先将工作模式设为负载均衡（balance）
+#   2. 等待负载均衡生效且启用的 SIM 链路就绪
+#   3. 在 probe_seconds 时间窗口内启动并采样 tcp-probe：
+#      - RTT/抖动采用 tcp-probe 的 rtt_ewma_ms / jitter_ms
+#      - 连接稳定性由 tcp-probe 的 state 与 connected_since 变化派生
+#      - RSRP 读取 tracker-sim 状态
+#   4. 全部启用的 SIM 达标则保持负载均衡，否则切换聚合模式
+#
+
+. /lib/functions.sh
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+TAG=bootmode
+RUNDIR=/var/run/bootmode
+ARMED_FILE=$RUNDIR/armed
+DONE_FILE=$RUNDIR/done
+STOP_FILE=$RUNDIR/stop
+STATUS_FILE=$RUNDIR/status.json
+RESULT_DIR=$RUNDIR/results
+TCP_PROBE_STATUS=/var/run/tcp-probe/status.jsonl
+
+SIM_LIST="sim4 sim5"
+DEFAULT_PROBE_SECONDS=300
+SIM_WAIT_TIMEOUT=90
+TCP_PROBE_STARTUP_TIMEOUT=15
+TCP_PROBE_STALE_SECONDS=5
+RSRP_MAX_AGE=60
+
+PROBE_SECONDS=$DEFAULT_PROBE_SECONDS
+PROBE_ELAPSED=0
+RESULT=""
+SUMMARY=""
+TCP_PROBE_START_TS=0
+
+log() {
+	logger -t "$TAG" "$*" 2>/dev/null
+}
+
+normalize_uint() {
+	local value=$1 default=$2 min=$3 max=$4
+
+	case "$value" in
+		''|*[!0-9]*) value=$default ;;
+	esac
+	[ "$value" -ge "$min" ] 2>/dev/null || value=$default
+	[ "$value" -le "$max" ] 2>/dev/null || value=$default
+	printf '%s' "$value"
+}
+
+normalize_int() {
+	local value=$1 default=$2 min=$3 max=$4
+
+	case "$value" in
+		''|-) value=$default ;;
+		-*)
+			case "${value#-}" in
+				''|*[!0-9]*) value=$default ;;
+			esac
+			;;
+		*[!0-9]*) value=$default ;;
+	esac
+	[ "$value" -ge "$min" ] 2>/dev/null || value=$default
+	[ "$value" -le "$max" ] 2>/dev/null || value=$default
+	printf '%s' "$value"
+}
+
+normalize_float() {
+	local value=$1 default=$2 min=$3 max=$4
+
+	case "$value" in
+		''|*[!0-9.]*|*.*.*|.*|*.) value=$default ;;
+	esac
+	if ! awk -v v="$value" -v lo="$min" -v hi="$max" 'BEGIN { exit !(v == v + 0 && v >= lo && v <= hi) }'; then
+		value=$default
+	fi
+	printf '%s' "$value"
+}
+
+load_settings() {
+	local enabled
+
+	enabled=$(uci -q get bootmode.settings.enabled 2>/dev/null)
+	case "$enabled" in
+		0|false|off|disabled) CONFIG_ENABLED=0 ;;
+		*) CONFIG_ENABLED=1 ;;
+	esac
+	PROBE_SECONDS=$(normalize_uint "$(uci -q get bootmode.settings.probe_seconds 2>/dev/null)" "$DEFAULT_PROBE_SECONDS" 1 3600)
+}
+
+sim_enabled() {
+	local value
+
+	value=$(uci -q get "bootmode.$1.enabled" 2>/dev/null)
+	case "$value" in
+		0|false|off|disabled) printf '0' ;;
+		*) printf '1' ;;
+	esac
+}
+
+sim_rtt_limit() {
+	normalize_uint "$(uci -q get "bootmode.$1.rtt" 2>/dev/null)" 100 1 5000
+}
+
+sim_jitter_limit() {
+	normalize_uint "$(uci -q get "bootmode.$1.jitter" 2>/dev/null)" 60 1 2000
+}
+
+sim_rsrp_limit() {
+	normalize_int "$(uci -q get "bootmode.$1.rsrp" 2>/dev/null)" -105 -140 -40
+}
+
+sim_mos_limit() {
+	normalize_float "$(uci -q get "bootmode.$1.mos" 2>/dev/null)" 3.5 1 5
+}
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+}
+
+json_bool() {
+	if [ "$1" = "1" ]; then
+		printf 'true'
+	else
+		printf 'false'
+	fi
+}
+
+json_num_or_null() {
+	case "$1" in
+		''|*[!0-9.-]*) printf 'null' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+kv_get() {
+	local file=$1 key=$2
+
+	[ -f "$file" ] || return 0
+	sed -n "s/^$key=//p" "$file" 2>/dev/null | head -n 1
+}
+
+write_result_file() {
+	local out=$1 tmp="${1}.tmp.$$"
+
+	cat > "$tmp" && mv -f "$tmp" "$out"
+}
+
+append_reason() {
+	local current=$1 item=$2
+
+	if [ -z "$current" ]; then
+		printf '%s' "$item"
+	else
+		printf '%s,%s' "$current" "$item"
+	fi
+}
+
+# 读取指定 SIM 的接口、IPv4、默认网关和策略路由表
+read_link_info() {
+	local sim=$1 st
+
+	LINK_UP=""
+	LINK_DEV=""
+	LINK_SRC=""
+	LINK_GW=""
+	LINK_TABLE=""
+
+	st=$(ifstatus "$sim" 2>/dev/null)
+	LINK_UP=$(printf '%s' "$st" | jsonfilter -q -e '@.up' 2>/dev/null)
+	LINK_DEV=$(printf '%s' "$st" | jsonfilter -q -e '@.l3_device' 2>/dev/null)
+	[ -z "$LINK_DEV" ] && LINK_DEV=$(printf '%s' "$st" | jsonfilter -q -e '@.device' 2>/dev/null)
+	LINK_SRC=$(printf '%s' "$st" | jsonfilter -q -e '@["ipv4-address"][0].address' 2>/dev/null)
+
+	LINK_TABLE=$(uci -q get "network.$sim.ip4table" 2>/dev/null)
+	[ -z "$LINK_TABLE" ] && LINK_TABLE=$(uci -q get "network.$sim.metric" 2>/dev/null)
+	[ -z "$LINK_TABLE" ] && LINK_TABLE=main
+
+	LINK_GW=$(printf '%s' "$st" | jsonfilter -q -l 1 -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null)
+	[ -z "$LINK_GW" ] && LINK_GW=$(printf '%s' "$st" | jsonfilter -q -l 1 -e '@.inactive.route[@.target="0.0.0.0"].nexthop' 2>/dev/null)
+	if [ -z "$LINK_GW" ] || [ "$LINK_GW" = "0.0.0.0" ]; then
+		if [ -n "$LINK_TABLE" ] && [ "$LINK_TABLE" != "main" ]; then
+			LINK_GW=$(ip -4 route show table "$LINK_TABLE" 2>/dev/null | awk '$1 == "default" && $2 == "via" { print $3; exit }')
+		fi
+	fi
+	[ "$LINK_GW" = "0.0.0.0" ] && LINK_GW=""
+}
+
+sim_is_ready() {
+	read_link_info "$1"
+	[ "$LINK_UP" = "true" ] && [ -n "$LINK_DEV" ] && [ -n "$LINK_SRC" ]
+}
+
+read_rsrp() {
+	local sim=$1 file="/tmp/tracker-sim/$sim/hcsq" val mtime now
+
+	[ -f "$file" ] || return 1
+	mtime=$(stat -c %Y "$file" 2>/dev/null)
+	now=$(date +%s)
+	case "$mtime" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ $((now - mtime)) -le "$RSRP_MAX_AGE" ] || return 1
+
+	val=$(jsonfilter -q -e '@.rsrp_dbm' < "$file" 2>/dev/null)
+	case "$val" in
+		''|-) return 1 ;;
+		-*)
+			case "${val#-}" in
+				''|*[!0-9]*) return 1 ;;
+			esac
+			;;
+		*[!0-9]*) return 1 ;;
+	esac
+	printf '%s' "$val"
+}
+
+# tcp-probe 为常驻守护进程：探测前仅确保其在运行，探测结束后不停止
+start_tcp_probe() {
+	if ! /etc/init.d/tcp-probe running >/dev/null 2>&1; then
+		/etc/init.d/tcp-probe start >/dev/null 2>&1
+	fi
+	TCP_PROBE_START_TS=$(date +%s)
+	log "tcp-probe resident daemon ensured (start_ts=${TCP_PROBE_START_TS})"
+}
+
+restore_tcp_probe() {
+	# 常驻运行，无需停止或恢复配置
+	return 0
+}
+
+# 读取 tcp-probe 状态文件中指定 SIM 的实时结果
+# 输出全局变量: TP_SIM_STATE TP_SIM_RTT TP_SIM_JITTER TP_SIM_LOSS TP_SIM_CS TP_SIM_CF TP_SIM_CAUSE TP_SIM_FRESH
+read_tcp_probe_sim() {
+	local sim=$1 line out now
+
+	TP_SIM_STATE="missing"
+	TP_SIM_RTT="-"
+	TP_SIM_JITTER="-"
+	TP_SIM_LOSS="-"
+	TP_SIM_CS="-"
+	TP_SIM_CF="-"
+	TP_SIM_CAUSE="-"
+	TP_SIM_FRESH=0
+
+	[ -f "$TCP_PROBE_STATUS" ] || return 0
+	line=$(grep -m1 "\"name\":\"$sim\"," "$TCP_PROBE_STATUS" 2>/dev/null)
+	[ -n "$line" ] || return 0
+
+	local TV_STATE="" TV_RTT="" TV_JITTER="" TV_LOSS="" TV_TS="" TV_CS="" TV_CF="" TV_UNPROBEABLE="" TV_ERROR=""
+	out=$(printf '%s' "$line" | jsonfilter -q \
+		-e 'TV_STATE=@.state' \
+		-e 'TV_RTT=@.rtt_ewma_ms' \
+		-e 'TV_JITTER=@.jitter_ms' \
+		-e 'TV_LOSS=@.loss_pct' \
+		-e 'TV_TS=@.ts' \
+		-e 'TV_CS=@.servers[0].connected_since' \
+		-e 'TV_CF=@.servers[0].consecutive_fail' \
+		-e 'TV_UNPROBEABLE=@.unprobeable' \
+		-e 'TV_ERROR=@.servers[0].error' 2>/dev/null)
+	eval "$out"
+
+	case "$TV_TS" in
+		''|*[!0-9]*) return 0 ;;
+	esac
+	now=$(date +%s)
+	[ $((now - TV_TS)) -le "$TCP_PROBE_STALE_SECONDS" ] || return 0
+	[ "$TV_TS" -ge "$TCP_PROBE_START_TS" ] || return 0
+
+	TP_SIM_FRESH=1
+	TP_SIM_STATE=${TV_STATE:-missing}
+	[ "$TV_UNPROBEABLE" = "true" ] && TP_SIM_STATE="unprobeable"
+
+	case "$TV_RTT" in ''|null|*[!0-9.-]*) TP_SIM_RTT="-" ;; *) TP_SIM_RTT="$TV_RTT" ;; esac
+	case "$TV_JITTER" in ''|null|*[!0-9.-]*) TP_SIM_JITTER="-" ;; *) TP_SIM_JITTER="$TV_JITTER" ;; esac
+	case "$TV_LOSS" in ''|null|*[!0-9.-]*) TP_SIM_LOSS="-" ;; *) TP_SIM_LOSS="$TV_LOSS" ;; esac
+	case "$TV_CS" in ''|*[!0-9]*) TP_SIM_CS="-" ;; *) TP_SIM_CS="$TV_CS" ;; esac
+	case "$TV_CF" in ''|*[!0-9]*) TP_SIM_CF="-" ;; *) TP_SIM_CF="$TV_CF" ;; esac
+
+	TP_SIM_CAUSE="-"
+	if [ -n "$TV_ERROR" ]; then
+		case "$TV_ERROR" in
+			*"Connection refused"*|*"connection refused"*|*"peer closed"*|*"invalid "*|*"bind "*|*"socket:"*|*"epoll"*|*"expected HELLO_ACK"*|*"input buffer overflow"*|*"output buffer overflow"*|*"encode frame failed"*|*"initializing"*)
+				TP_SIM_CAUSE="other"
+				;;
+			*"pong timeout"*|*"connect timeout"*|*"hello timeout"*|*"connection closed"*|*"recv:"*|*"send:"*|*"connect:"*|*"Network is unreachable"*|*"No route to host"*|*"Host is unreachable"*|*"Connection timed out"*|*"Connection reset by peer"*|*"Broken pipe"*)
+				TP_SIM_CAUSE="network"
+				;;
+			*)
+				TP_SIM_CAUSE="unknown"
+				;;
+		esac
+	fi
+}
+
+wait_tcp_probe_ready() {
+	local waited=0 sim all_ready
+
+	while [ "$waited" -lt "$TCP_PROBE_STARTUP_TIMEOUT" ]; do
+		[ -f "$STOP_FILE" ] && return 1
+		all_ready=1
+		for sim in $SIM_LIST; do
+			[ "$(sim_enabled "$sim")" = "1" ] || continue
+			read_tcp_probe_sim "$sim"
+			if [ "$TP_SIM_FRESH" != "1" ] || [ "$TP_SIM_STATE" != "up" ]; then
+				all_ready=0
+			fi
+		done
+		if [ "$all_ready" -eq 1 ]; then
+			log "tcp-probe ready after ${waited}s"
+			return 0
+		fi
+		sleep 1
+		waited=$((waited + 1))
+	done
+
+	log "tcp-probe startup timeout after ${waited}s"
+	return 0
+}
+
+sample_tick() {
+	local tick=$1 sim val
+
+	for sim in $SIM_LIST; do
+		[ "$(sim_enabled "$sim")" = "1" ] || continue
+		read_tcp_probe_sim "$sim"
+		printf '%s %s %s %s %s %s %s\n' \
+			"$TP_SIM_STATE" "$TP_SIM_RTT" "$TP_SIM_JITTER" "$TP_SIM_LOSS" "$TP_SIM_CS" "$TP_SIM_CF" "$TP_SIM_CAUSE" \
+			>> "$RESULT_DIR/$sim.samples"
+	done
+
+	if [ $((tick % 5)) -eq 0 ]; then
+		for sim in $SIM_LIST; do
+			[ "$(sim_enabled "$sim")" = "1" ] || continue
+			if val=$(read_rsrp "$sim"); then
+				printf '%s\n' "$val" >> "$RESULT_DIR/$sim.rsrp"
+			fi
+		done
+	fi
+}
+
+write_disabled_result() {
+	local sim=$1 out="$RESULT_DIR/$1.result"
+
+	write_result_file "$out" <<-EOF
+		name=$sim
+		enabled=0
+		link_up=0
+		state=disabled
+		tcp_state=
+		samples=
+		up_samples=
+		down_samples=
+		degraded_samples=
+		invalid_samples=
+		reconnects=
+		reconnects_ignored=
+		reconnects_unknown=
+		max_consecutive_fail=
+		rtt_ms=
+		jitter_ms=
+		loss_pct=
+		mos=
+		rsrp_dbm=
+		rtt_limit=
+		jitter_limit=
+		mos_limit=
+		rsrp_limit=
+		pass=1
+		reason=disabled
+	EOF
+}
+
+# 根据指定 SIM 的 tcp-probe 采样和 RSRP 采样生成判定结果
+evaluate_sim() {
+	local sim=$1 out="$RESULT_DIR/$1.result"
+	local rtt_thr jitter_thr rsrp_thr mos_thr
+	local stats s_total s_up s_deg s_down s_unprobe s_invalid s_reconn s_reconn_ignored s_reconn_unknown s_rtt s_jit s_loss s_metrics s_maxcf s_last
+	local rsrp_avg="" mos_avg="" pass=1 reason=""
+	local rtt_json="" jitter_json="" loss_json="" link_up=0
+
+	rtt_thr=$(sim_rtt_limit "$sim")
+	jitter_thr=$(sim_jitter_limit "$sim")
+	rsrp_thr=$(sim_rsrp_limit "$sim")
+	mos_thr=$(sim_mos_limit "$sim")
+
+	stats=$(awk '
+		NF >= 6 {
+			n++
+			st = $1
+			if (st == "up") up++
+			else if (st == "down") down++
+			else if (st == "degraded") degraded++
+			else if (st == "unprobeable") unprobe++
+			else invalid++
+			last = st
+			if ($2 != "-" && $3 != "-") {
+				rtt += $2
+				jitter += $3
+				if ($4 != "-") loss += $4
+				metrics++
+			}
+			cause = (NF >= 7 ? $7 : "-")
+			if (cause == "network") net_seen = 1
+			else if (cause == "other") other_seen = 1
+			cs = $5
+			if (cs != "-" && cs + 0 > 0) {
+				if (prev_cs > 0 && cs + 0 != prev_cs) {
+					if (net_seen) reconn++
+					else if (other_seen) reconn_ignored++
+					else reconn_unknown++
+					net_seen = 0
+					other_seen = 0
+				}
+				prev_cs = cs + 0
+			}
+			cf = $6
+			if (cf != "-" && cf + 0 > max_cf) max_cf = cf + 0
+		}
+		END {
+			if (metrics > 0)
+				printf "%d %d %d %d %d %d %d %d %d %.1f %.1f %.1f %d %d %s\n", n, up, degraded, down, unprobe, invalid, reconn, reconn_ignored, reconn_unknown, rtt / metrics, jitter / metrics, loss / metrics, metrics, max_cf, (last == "" ? "missing" : last)
+			else
+				printf "%d %d %d %d %d %d %d %d %d 0 0 0 %d %d %s\n", n, up, degraded, down, unprobe, invalid, reconn, reconn_ignored, reconn_unknown, metrics, max_cf, (last == "" ? "missing" : last)
+		}
+	' "$RESULT_DIR/$sim.samples" 2>/dev/null)
+
+	read s_total s_up s_deg s_down s_unprobe s_invalid s_reconn s_reconn_ignored s_reconn_unknown s_rtt s_jit s_loss s_metrics s_maxcf s_last <<EOF
+$stats
+EOF
+
+	if [ -f "$RESULT_DIR/$sim.rsrp" ]; then
+		rsrp_avg=$(awk 'NF && $1 ~ /^-?[0-9]+$/ { sum += $1; n++ } END { if (n > 0) printf "%.1f", sum / n }' "$RESULT_DIR/$sim.rsrp" 2>/dev/null)
+	fi
+
+	if [ "$s_last" = "up" ]; then
+		link_up=1
+	fi
+	if [ "$s_metrics" -gt 0 ] 2>/dev/null; then
+		rtt_json="$s_rtt"
+		jitter_json="$s_jit"
+		loss_json="$s_loss"
+		# MOS 与调试页保持一致：ITU-T G.107 E-model（G.711，单向时延=RTT/2）
+		if [ -n "$rtt_json" ]; then
+			mos_avg=$(awk -v rtt="$rtt_json" -v loss="${loss_json:-0}" 'BEGIN {
+				delay = rtt / 2
+				if (delay < 0) delay = 0
+				if (loss < 0) loss = 0
+				if (loss > 100) loss = 100
+				id = 0.024 * delay + (delay > 177.3 ? 0.11 * (delay - 177.3) : 0)
+				ie = 95 * loss / (loss + 4.3)
+				r = 93.2 - id - ie
+				if (r <= 0) mos = 1
+				else if (r >= 100) mos = 4.5
+				else {
+					mos = 1 + 0.035 * r + r * (r - 60) * (100 - r) * 7e-6
+					if (mos < 1) mos = 1
+					if (mos > 4.5) mos = 4.5
+				}
+				printf "%.2f", mos
+			}')
+		fi
+	fi
+
+	if [ -z "$s_total" ] || [ "$s_total" -eq 0 ] 2>/dev/null; then
+		pass=0
+		reason=$(append_reason "$reason" "tcp_probe_unavailable")
+	else
+		if [ "$s_invalid" -gt 0 ] 2>/dev/null; then
+			pass=0
+			reason=$(append_reason "$reason" "tcp_probe_stale")
+		fi
+		if [ "$s_unprobe" -gt 0 ] 2>/dev/null; then
+			pass=0
+			reason=$(append_reason "$reason" "tcp_probe_unprobeable")
+		fi
+		if [ "$s_down" -gt 0 ] 2>/dev/null; then
+			pass=0
+			reason=$(append_reason "$reason" "tcp_probe_down")
+		fi
+		if [ "$s_deg" -gt 0 ] 2>/dev/null; then
+			pass=0
+			reason=$(append_reason "$reason" "tcp_probe_degraded")
+		fi
+		if [ "$s_reconn" -gt 0 ] 2>/dev/null; then
+			pass=0
+			reason=$(append_reason "$reason" "tcp_probe_reconnect")
+		fi
+		if [ "$s_last" != "up" ] && [ "$s_down" -eq 0 ] 2>/dev/null; then
+			pass=0
+			reason=$(append_reason "$reason" "tcp_probe_not_up")
+		fi
+
+		if [ -z "$s_metrics" ] || [ "$s_metrics" -eq 0 ] 2>/dev/null; then
+			pass=0
+			reason=$(append_reason "$reason" "tcp_probe_unavailable")
+		else
+			if ! awk -v a="$s_rtt" -v b="$rtt_thr" 'BEGIN { exit !(a <= b) }'; then
+				pass=0
+				reason=$(append_reason "$reason" "rtt_exceeded")
+			fi
+			if ! awk -v a="$s_jit" -v b="$jitter_thr" 'BEGIN { exit !(a <= b) }'; then
+				pass=0
+				reason=$(append_reason "$reason" "jitter_exceeded")
+			fi
+			if [ -z "$mos_avg" ]; then
+				pass=0
+				reason=$(append_reason "$reason" "mos_unavailable")
+			elif ! awk -v a="$mos_avg" -v b="$mos_thr" 'BEGIN { exit !(a >= b) }'; then
+				pass=0
+				reason=$(append_reason "$reason" "mos_below_threshold")
+			fi
+		fi
+	fi
+
+	if [ -z "$rsrp_avg" ]; then
+		pass=0
+		reason=$(append_reason "$reason" "rsrp_unavailable")
+	elif ! awk -v a="$rsrp_avg" -v b="$rsrp_thr" 'BEGIN { exit !(a >= b) }'; then
+		pass=0
+		reason=$(append_reason "$reason" "rsrp_below_threshold")
+	fi
+
+	log "$sim result: samples=${s_total:-0} up=${s_up:-0} degraded=${s_deg:-0} down=${s_down:-0} invalid=${s_invalid:-0} reconnects=${s_reconn:-0} ignored_reconnects=${s_reconn_ignored:-0} unknown_reconnects=${s_reconn_unknown:-0} rtt=${rtt_json:--}ms jitter=${jitter_json:--}ms mos=${mos_avg:--} rsrp=${rsrp_avg:--}dBm pass=$pass ${reason:+reason=$reason}"
+
+	write_result_file "$out" <<-EOF
+		name=$sim
+		enabled=1
+		link_up=$link_up
+		state=probed
+		tcp_state=$s_last
+		samples=$s_total
+		up_samples=$s_up
+		down_samples=$s_down
+		degraded_samples=$s_deg
+		invalid_samples=$s_invalid
+		reconnects=$s_reconn
+		reconnects_ignored=$s_reconn_ignored
+		reconnects_unknown=$s_reconn_unknown
+		max_consecutive_fail=$s_maxcf
+		rtt_ms=$rtt_json
+		jitter_ms=$jitter_json
+		loss_pct=$loss_json
+		mos=$mos_avg
+		rsrp_dbm=$rsrp_avg
+		rtt_limit=$rtt_thr
+		jitter_limit=$jitter_thr
+		mos_limit=$mos_thr
+		rsrp_limit=$rsrp_thr
+		pass=$pass
+		reason=$reason
+	EOF
+}
+
+write_status() {
+	local phase=$1 message=$2 result=${3:-}
+	local now first=1 tmp sim enabled file up state tcp_state samples up_samples down_samples degraded_samples invalid_samples reconnects reconnects_ignored reconnects_unknown max_consecutive_fail rtt jitter loss mos rsrp rtt_limit jitter_limit mos_limit rsrp_limit pass reason
+
+	load_settings
+	now=$(date +%s)
+	mkdir -p "$RUNDIR"
+	tmp="${STATUS_FILE}.tmp.$$"
+
+	{
+		printf '{"updated":%s,"phase":"%s","message":"%s","mode":"%s","initial_mode":"balance","fallback_mode":"aggregate","probe_seconds":%s,"elapsed":%s,"result":"%s","sims":[' \
+			"$now" \
+			"$(json_escape "$phase")" \
+			"$(json_escape "$message")" \
+			"$(json_escape "$(uci -q get global.global.mode 2>/dev/null)")" \
+			"$PROBE_SECONDS" \
+			"${PROBE_ELAPSED:-0}" \
+			"$(json_escape "$result")"
+
+		for sim in $SIM_LIST; do
+			enabled=$(sim_enabled "$sim")
+			rtt_limit=$(sim_rtt_limit "$sim")
+			jitter_limit=$(sim_jitter_limit "$sim")
+			mos_limit=$(sim_mos_limit "$sim")
+			rsrp_limit=$(sim_rsrp_limit "$sim")
+			file="$RESULT_DIR/$sim.result"
+			up=0
+			state=pending
+			tcp_state=""
+			samples=""
+			up_samples=""
+			down_samples=""
+			degraded_samples=""
+			invalid_samples=""
+			reconnects=""
+			reconnects_ignored=""
+			reconnects_unknown=""
+			max_consecutive_fail=""
+			rtt=""
+			jitter=""
+			loss=""
+			mos=""
+			rsrp=""
+			pass=0
+			reason=""
+
+			if [ "$enabled" != "1" ]; then
+				state=disabled
+				pass=1
+				reason=disabled
+			elif [ -f "$file" ]; then
+				up=$(kv_get "$file" link_up)
+				state=$(kv_get "$file" state)
+				tcp_state=$(kv_get "$file" tcp_state)
+				samples=$(kv_get "$file" samples)
+				up_samples=$(kv_get "$file" up_samples)
+				down_samples=$(kv_get "$file" down_samples)
+				degraded_samples=$(kv_get "$file" degraded_samples)
+				invalid_samples=$(kv_get "$file" invalid_samples)
+				reconnects=$(kv_get "$file" reconnects)
+				reconnects_ignored=$(kv_get "$file" reconnects_ignored)
+				reconnects_unknown=$(kv_get "$file" reconnects_unknown)
+				max_consecutive_fail=$(kv_get "$file" max_consecutive_fail)
+				rtt=$(kv_get "$file" rtt_ms)
+				jitter=$(kv_get "$file" jitter_ms)
+				loss=$(kv_get "$file" loss_pct)
+				mos=$(kv_get "$file" mos)
+				rsrp=$(kv_get "$file" rsrp_dbm)
+				pass=$(kv_get "$file" pass)
+				reason=$(kv_get "$file" reason)
+			fi
+
+			[ "$first" -eq 1 ] || printf ','
+			first=0
+			printf '{"name":"%s","enabled":%s,"up":%s,"state":"%s","tcp_state":"%s","samples":%s,"up_samples":%s,"down_samples":%s,"degraded_samples":%s,"invalid_samples":%s,"reconnects":%s,"reconnects_ignored":%s,"reconnects_unknown":%s,"max_consecutive_fail":%s,"loss_pct":%s,"rtt_ms":%s,"jitter_ms":%s,"mos":%s,"rsrp_dbm":%s,"rtt_limit":%s,"jitter_limit":%s,"mos_limit":%s,"rsrp_limit":%s,"pass":%s,"reason":"%s"}' \
+				"$sim" \
+				"$(json_bool "$enabled")" \
+				"$(json_bool "$up")" \
+				"$(json_escape "$state")" \
+				"$(json_escape "$tcp_state")" \
+				"$(json_num_or_null "$samples")" \
+				"$(json_num_or_null "$up_samples")" \
+				"$(json_num_or_null "$down_samples")" \
+				"$(json_num_or_null "$degraded_samples")" \
+				"$(json_num_or_null "$invalid_samples")" \
+				"$(json_num_or_null "$reconnects")" \
+				"$(json_num_or_null "$reconnects_ignored")" \
+				"$(json_num_or_null "$reconnects_unknown")" \
+				"$(json_num_or_null "$max_consecutive_fail")" \
+				"$(json_num_or_null "$loss")" \
+				"$(json_num_or_null "$rtt")" \
+				"$(json_num_or_null "$jitter")" \
+				"$(json_num_or_null "$mos")" \
+				"$(json_num_or_null "$rsrp")" \
+				"$rtt_limit" \
+				"$jitter_limit" \
+				"$mos_limit" \
+				"$rsrp_limit" \
+				"$(json_bool "$pass")" \
+				"$(json_escape "$reason")"
+		done
+		printf ']}'
+	} > "$tmp" && mv -f "$tmp" "$STATUS_FILE"
+}
+
+prepare() {
+	local current
+
+	load_settings
+	[ "$CONFIG_ENABLED" = "1" ] || return 0
+
+	mkdir -p "$RUNDIR"
+	[ -f "$ARMED_FILE" ] && return 0
+
+	current=$(uci -q get global.global.mode 2>/dev/null)
+	uci -q set global.global.mode='balance' 2>/dev/null || true
+	uci -q commit global 2>/dev/null || true
+	printf '%s\n' "$(date +%s)" > "$ARMED_FILE"
+	log "boot armed: global.mode ${current:-unset} -> balance"
+}
+
+wait_ready() {
+	local waited=0 mode_ok=0 sims_ok=1 sim current_mode
+
+	# 等待 S99 的 openmptcprouter-vps 应用负载均衡模式，避免启动竞态
+	sleep 5
+
+	while [ "$waited" -lt "$SIM_WAIT_TIMEOUT" ]; do
+		[ -f "$STOP_FILE" ] && return 1
+
+		current_mode=$(uci -q get global.global.mode 2>/dev/null)
+		mode_ok=0
+		if [ "$current_mode" != "balance" ]; then
+			# 手动重新探测时可能当前为聚合/单卡模式，不要求 mwan3 运行
+			mode_ok=1
+		elif /etc/init.d/mwan3 running >/dev/null 2>&1; then
+			mode_ok=1
+		fi
+
+		sims_ok=1
+		for sim in $SIM_LIST; do
+			[ "$(sim_enabled "$sim")" = "1" ] || continue
+			if ! sim_is_ready "$sim"; then
+				sims_ok=0
+			fi
+		done
+
+		if [ "$mode_ok" -eq 1 ] && [ "$sims_ok" -eq 1 ]; then
+			log "ready after ${waited}s: balance mode and enabled sims up"
+			return 0
+		fi
+
+		sleep 2
+		waited=$((waited + 2))
+	done
+
+	log "wait ready timeout after ${waited}s: mode_ok=${mode_ok} sims_ok=${sims_ok}"
+	return 0
+}
+
+apply_mode() {
+	local target=$1 current attempt=0 rc=1
+
+	current=$(uci -q get global.global.mode 2>/dev/null)
+	[ "$current" = "$target" ] && return 0
+
+	uci -q set global.global.mode="$target" 2>/dev/null || true
+	uci -q commit global 2>/dev/null || true
+
+	while [ "$attempt" -lt 2 ]; do
+		attempt=$((attempt + 1))
+		/etc/init.d/openmptcprouter-vps restart >/dev/null 2>&1
+		rc=$?
+		if [ "$rc" -eq 0 ] && [ "$(uci -q get global.global.mode 2>/dev/null)" = "$target" ]; then
+			return 0
+		fi
+		log "apply mode ${target} attempt ${attempt} failed (rc=${rc}), retry"
+		sleep 5
+	done
+	return 1
+}
+
+# 判断单条非 SIM4/SIM5 链路是否有可用网络（tcp-probe 常驻实时状态）
+tcp_probe_iface_available() {
+	local iface=$1 line out now
+	local L_STATE="" L_TS="" L_UNPROBEABLE=""
+
+	[ -f "$TCP_PROBE_STATUS" ] || return 1
+	line=$(grep -m1 "\"name\":\"$iface\"," "$TCP_PROBE_STATUS" 2>/dev/null)
+	[ -n "$line" ] || return 1
+
+	out=$(printf '%s' "$line" | jsonfilter -q \
+		-e 'L_STATE=@.state' \
+		-e 'L_TS=@.ts' \
+		-e 'L_UNPROBEABLE=@.unprobeable' 2>/dev/null)
+	eval "$out"
+
+	[ "$L_UNPROBEABLE" = "true" ] && return 1
+	case "$L_STATE" in
+		up|degraded) ;;
+		*) return 1 ;;
+	esac
+	case "$L_TS" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	now=$(date +%s)
+	[ $((now - L_TS)) -le "$TCP_PROBE_STALE_SECONDS" ] || return 1
+
+	log "aggregate fallback link available: ${iface} state=${L_STATE}"
+	return 0
+}
+
+# SIM1~SIM3 或 WANx 中任意一条有网络，聚合模式才有可用底层链路
+aggregate_fallback_available() {
+	local iface
+
+	[ -f "$TCP_PROBE_STATUS" ] || return 1
+	for iface in $(uci -q show network 2>/dev/null | sed -n 's/^network\.\([A-Za-z0-9_]*\)=interface$/\1/p'); do
+		case "$iface" in
+			sim1|sim2|sim3|SIM1|SIM2|SIM3|wan*|WAN*) ;;
+			*) continue ;;
+		esac
+		tcp_probe_iface_available "$iface" && return 0
+	done
+	return 1
+}
+
+evaluate() {
+	local sim enabled pass all_pass=1 any_enabled=0 file
+
+	for sim in $SIM_LIST; do
+		enabled=$(sim_enabled "$sim")
+		if [ "$enabled" = "1" ]; then
+			any_enabled=1
+			evaluate_sim "$sim"
+			file="$RESULT_DIR/$sim.result"
+			pass=$(kv_get "$file" pass)
+			[ "$pass" = "1" ] || all_pass=0
+		else
+			write_disabled_result "$sim"
+		fi
+	done
+
+	if [ "$any_enabled" -ne 1 ]; then
+		RESULT="keep_balance"
+		SUMMARY="no enabled sim, keep balance"
+		log "$SUMMARY"
+		return 0
+	fi
+
+	if [ "$all_pass" -eq 1 ]; then
+		RESULT="keep_balance"
+		SUMMARY="all enabled sims passed, keep balance"
+		log "$SUMMARY"
+		if ! apply_mode balance; then
+			SUMMARY="all enabled sims passed, apply balance failed"
+			log "$SUMMARY"
+		fi
+		return 0
+	fi
+
+	if ! aggregate_fallback_available; then
+		RESULT="keep_balance_no_fallback"
+		SUMMARY="sim quality bad but no sim1-3/wan link available, keep balance"
+		log "$SUMMARY"
+		if ! apply_mode balance; then
+			SUMMARY="sim quality bad, no fallback link, apply balance failed"
+			log "$SUMMARY"
+		fi
+		return 0
+	fi
+
+	RESULT="switch_aggregate"
+	SUMMARY="sim quality not good, switch to aggregate"
+	log "$SUMMARY"
+	write_status switching "$SUMMARY" "$RESULT"
+	if ! apply_mode aggregate; then
+		SUMMARY="switch to aggregate failed"
+		log "$SUMMARY"
+	fi
+	return 0
+}
+
+cleanup_all() {
+	restore_tcp_probe
+}
+
+stop_probe() {
+	load_settings
+	mkdir -p "$RUNDIR"
+	touch "$STOP_FILE" "$DONE_FILE"
+	restore_tcp_probe
+	rm -rf "$RESULT_DIR"
+	PROBE_ELAPSED=0
+	RESULT="stopped"
+	SUMMARY="probe stopped"
+	write_status stopped "$SUMMARY" "$RESULT"
+	log "probe stopped"
+}
+
+handle_stopped() {
+	restore_tcp_probe
+	rm -rf "$RESULT_DIR"
+	touch "$DONE_FILE"
+	RESULT="stopped"
+	SUMMARY="probe stopped"
+	write_status stopped "$SUMMARY" "$RESULT"
+	log "probe stopped"
+	idle_loop
+}
+
+idle_loop() {
+	while :; do
+		sleep 3600 &
+		wait $! 2>/dev/null
+	done
+}
+
+run() {
+	local sim tick
+
+	mkdir -p "$RUNDIR" "$RESULT_DIR"
+	load_settings
+	[ "$CONFIG_ENABLED" = "1" ] || exit 0
+
+	trap 'cleanup_all' EXIT
+	trap 'cleanup_all; exit 0' TERM INT
+
+	prepare
+
+	if [ -f "$DONE_FILE" ]; then
+		log "boot decision already completed, skip"
+		idle_loop
+		return 0
+	fi
+
+	rm -f "$STOP_FILE"
+	PROBE_ELAPSED=0
+	log "boot probe start: probe_seconds=${PROBE_SECONDS}"
+	write_status waiting "waiting for balance mode and sim links"
+
+	if ! wait_ready; then
+		handle_stopped
+		return 0
+	fi
+
+	write_status probing "starting tcp-probe"
+	start_tcp_probe
+	if ! wait_tcp_probe_ready; then
+		handle_stopped
+		return 0
+	fi
+
+	rm -rf "$RESULT_DIR"
+	mkdir -p "$RESULT_DIR"
+	log "sampling tcp-probe for ${PROBE_SECONDS}s"
+
+	tick=0
+	while [ "$tick" -lt "$PROBE_SECONDS" ]; do
+		if [ -f "$STOP_FILE" ]; then
+			handle_stopped
+			return 0
+		fi
+		PROBE_ELAPSED=$tick
+		sample_tick "$tick"
+		if [ $((tick % 5)) -eq 0 ] && [ "$tick" -gt 0 ]; then
+			write_status probing "probing ${tick}/${PROBE_SECONDS}s"
+		fi
+		sleep 1
+		tick=$((tick + 1))
+	done
+
+	PROBE_ELAPSED=$PROBE_SECONDS
+	if [ -f "$STOP_FILE" ]; then
+		handle_stopped
+		return 0
+	fi
+
+	restore_tcp_probe
+	evaluate
+	touch "$DONE_FILE"
+	write_status done "$SUMMARY" "$RESULT"
+	log "boot probe finished: result=${RESULT} (${SUMMARY})"
+
+	idle_loop
+}
+
+case "$1" in
+	prepare)
+		prepare
+		;;
+	cleanup)
+		cleanup_all
+		;;
+	stop_probe)
+		stop_probe
+		;;
+	run)
+		run
+		;;
+	*)
+		echo "usage: $0 {prepare|cleanup|stop_probe|run}" >&2
+		exit 1
+		;;
+esac

@@ -1,6 +1,6 @@
 config tcp-probe 'config'
-	# 探测功能开关（1 开启 / 0 关闭）；每次开机默认关闭，需在 OUI「调试」页面手动启用
-	option enable '0'
+	# tcp-probe 常驻守护进程（固定启用，开机自动启动，不再通过页面关闭）
+	option enable '1'
 	# 服务端 tcp-probe 监听端口
 	option port '65501'
 	# 设备序列号，留空时读取 openmptcprouter.settings.serial

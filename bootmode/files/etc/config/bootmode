@@ -1,0 +1,40 @@
+# 全局设置段：控制开机默认工作模式、探测时长以及隐藏页面访问地址
+config bootmode 'settings'
+	# 是否启用开机自动探测与模式选择：1=启用，0=关闭
+	option enabled '1'
+	# 开机默认进入的工作模式：balance=负载均衡模式（当前需求固定为 balance）
+	option initial_mode 'balance'
+	# SIM4/SIM5 探测不达标时切换的目标工作模式：aggregate=聚合模式
+	option fallback_mode 'aggregate'
+	# 链路质量持续探测时长（秒），允许范围 1~3600，默认 300；网页按 60 秒步进调整
+	# tcp-probe 作为常驻守护进程运行，探测期间采样其 RTT/抖动/MOS 及连接稳定性结果
+	option probe_seconds '300'
+	# 隐藏设置页面的访问路径（相对路由器根路径，页面路由不在侧边栏显示）
+	# 实际访问地址示例：http://<路由器IP>/#/bootSet，例如 http://192.168.16.42/#/bootSet
+	option hidden_page_url '/#/bootSet'
+
+# SIM4 链路探测配置段：对应模组 5G-4 / 接口 sim4
+config sim 'sim4'
+	# 是否让 SIM4 参与开机探测：1=参与，0=不参与
+	option enabled '1'
+	# RTT 时延上限阈值（毫秒）：平均 RTT ≤ 该值才达标，允许范围 1~5000
+	option rtt '100'
+	# 抖动上限阈值（毫秒）：抖动 ≤ 该值才达标，允许范围 1~2000
+	option jitter '60'
+	# MOS 评分下限（1~5，越接近 5 越好）：基于 tcp-probe 平均 RTT/丢包按 ITU-T G.107 E-model 计算，MOS ≥ 该值才达标，允许范围 1~5
+	option mos '2.5'
+	# RSRP 信号强度下限阈值（dBm）：RSRP ≥ 该值才达标，允许范围 -140~-40
+	option rsrp '-105'
+
+# SIM5 链路探测配置段：对应模组 5G-5 / 接口 sim5
+config sim 'sim5'
+	# 是否让 SIM5 参与开机探测：1=参与，0=不参与
+	option enabled '1'
+	# RTT 时延上限阈值（毫秒）：平均 RTT ≤ 该值才达标，允许范围 1~5000
+	option rtt '100'
+	# 抖动上限阈值（毫秒）：抖动 ≤ 该值才达标，允许范围 1~2000
+	option jitter '60'
+	# MOS 评分下限（1~5，越接近 5 越好）：基于 tcp-probe 平均 RTT/丢包按 ITU-T G.107 E-model 计算，MOS ≥ 该值才达标，允许范围 1~5
+	option mos '2.5'
+	# RSRP 信号强度下限阈值（dBm）：RSRP ≥ 该值才达标，允许范围 -140~-40
+	option rsrp '-105'

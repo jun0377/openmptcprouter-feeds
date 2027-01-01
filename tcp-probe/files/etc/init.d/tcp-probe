@@ -8,21 +8,8 @@ GEN=/usr/share/tcp-probe/gen-config.sh
 DEFAULT_GEN=/usr/share/tcp-probe/gen-default-config.sh
 CONF_FILE=/var/etc/tcp-probe.conf
 
-# 每次开机默认关闭调试：仅重置开关为 0，不拉起 tcp-probe 进程；
-# 需要用户在 OUI「调试」页面点击「启用调试」后手动开启。
-boot() {
-	uci -q set tcp-probe.config.enable='0'
-	uci -q commit tcp-probe
-	[ -x "$DEFAULT_GEN" ] && "$DEFAULT_GEN" >/dev/null 2>&1
-	return 0
-}
-
+# tcp-probe 常驻守护进程，开机自动启动，不再提供关闭调试入口。
 start_service() {
-	local enable
-
-	enable=$(uci -q get tcp-probe.config.enable)
-	[ "$enable" = "0" ] && return 0
-
 	[ -x "$DEFAULT_GEN" ] && "$DEFAULT_GEN" >/dev/null 2>&1
 	mkdir -p /var/run/tcp-probe /var/etc
 	"$GEN" "$CONF_FILE" || {
