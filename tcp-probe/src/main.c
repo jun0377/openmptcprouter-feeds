@@ -123,6 +123,8 @@ struct probe_conn {
 	int loss_len;
 	int consecutive_ok;
 	int consecutive_fail;
+	/* 握手阶段失败说明对端端口可达但不是 tcp-probe 服务(旧版服务器无探测模块) */
+	int probe_unavailable;
 	int quality_bad_count;
 	int quality_good_count;
 	uint32_t retrans;
@@ -231,11 +233,14 @@ static const char *phase_name(enum conn_phase p)
 
 /* 汇总某条链路下所有服务器连接，选出用于展示/入库的最优连接 */
 static struct probe_conn *pick_link_best(int link_idx,
-					 enum link_state *lstate_out)
+					 enum link_state *lstate_out,
+					 int *unprobeable_out)
 {
 	struct probe_conn *best = NULL;
 	int has_up = 0;
 	int has_degraded = 0;
+	int has_conn = 0;
+	int all_unavailable = 1;
 	int j;
 
 	for (j = 0; j < g_conn_count; ++j) {
@@ -243,6 +248,9 @@ static struct probe_conn *pick_link_best(int link_idx,
 
 		if (c->link_idx != link_idx)
 			continue;
+		has_conn = 1;
+		if (!c->probe_unavailable)
+			all_unavailable = 0;
 		if (c->state == LSTATE_UP) {
 			has_up = 1;
 			if (best == NULL || best->state != LSTATE_UP ||
@@ -263,6 +271,9 @@ static struct probe_conn *pick_link_best(int link_idx,
 				      : (has_degraded ? LSTATE_DEGRADED
 						      : LSTATE_DOWN);
 	}
+	if (unprobeable_out != NULL)
+		*unprobeable_out = (has_conn && !has_up && !has_degraded &&
+				    all_unavailable);
 	return best;
 }
 
@@ -497,7 +508,7 @@ static void history_sample_all(void)
 
 	for (i = 0; i < g_cfg.link_count; ++i) {
 		enum link_state lstate = LSTATE_DOWN;
-		struct probe_conn *best = pick_link_best(i, &lstate);
+		struct probe_conn *best = pick_link_best(i, &lstate, NULL);
 
 		history_insert_sample(i, best, lstate, now);
 	}
@@ -550,12 +561,29 @@ static void conn_fail(struct probe_conn *c, const char *fmt, ...)
 {
 	va_list ap;
 	char reason[MAX_ERROR];
+	enum conn_phase phase_before = c->phase;
 	int next_backoff;
 	int64_t now = now_ms();
 
 	va_start(ap, fmt);
 	vsnprintf(reason, sizeof(reason), fmt, ap);
 	va_end(ap);
+
+	/*
+	 * 区分“链路离线”和“服务器无法探测”：
+	 * - 建连被拒绝(端口有响应但无服务)或进入 HELLO 阶段后握手失败,
+	 *   说明对端可达但不是 tcp-probe 服务(常见于旧版本服务器没有探测模块);
+	 * - 建连超时/网络不可达等按普通离线处理。
+	 */
+	if (phase_before == PHASE_WAIT_HELLO) {
+		c->probe_unavailable = 1;
+	} else if (phase_before == PHASE_CONNECTING &&
+		   strstr(reason, "Connection refused") != NULL) {
+		c->probe_unavailable = 1;
+	} else if (phase_before == PHASE_CONNECTING ||
+		   phase_before == PHASE_UP) {
+		c->probe_unavailable = 0;
+	}
 
 	conn_close_fd(c);
 	c->phase = PHASE_BACKOFF;
@@ -858,6 +886,7 @@ static bool handle_hello_ack(struct probe_conn *c)
 	c->phase = PHASE_UP;
 	c->awaiting_pong = 0;
 	c->backoff_ms = 0;
+	c->probe_unavailable = 0;
 	c->consecutive_fail = 0;
 	c->consecutive_ok++;
 	c->quality_bad_count = 0;
@@ -1164,7 +1193,8 @@ static void write_status(void)
 	for (i = 0; i < g_cfg.link_count; ++i) {
 		const struct link_cfg *l = &g_cfg.links[i];
 		enum link_state lstate = LSTATE_DOWN;
-		struct probe_conn *best = pick_link_best(i, &lstate);
+		int unprobeable = 0;
+		struct probe_conn *best = pick_link_best(i, &lstate, &unprobeable);
 
 		if (best == NULL)
 			continue;
@@ -1227,7 +1257,10 @@ static void write_status(void)
 			json_string(fp, c->error);
 			fputc('}', fp);
 		}
-		fprintf(fp, "],\"ts\":%lld}\n", (long long)now);
+		fputs("]", fp);
+		if (unprobeable)
+			fputs(",\"unprobeable\":true", fp);
+		fprintf(fp, ",\"ts\":%lld}\n", (long long)now);
 	}
 
 	if (fclose(fp) != 0) {
