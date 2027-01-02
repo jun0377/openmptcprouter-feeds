@@ -143,6 +143,11 @@ if [ -f /proc/sys/net/mptcp/mptcp_enabled ]; then
 
 # 新版本MPTCP处理
 else
+	# 串行化 endpoint 读-删-增操作，避免 mptcp init / hotplug / mptcp-endpoint 并发冲突
+	if command -v flock >/dev/null 2>&1; then
+		exec 9>/var/run/mptcp-endpoint.lock 2>/dev/null || true
+		flock 9 2>/dev/null || true
+	fi
 	endpoint="$(ip mptcp endpoint show)"
 	if [ -n "$TYPE" ]; then
 		# Remove not needed if* interfaces in MPTCP

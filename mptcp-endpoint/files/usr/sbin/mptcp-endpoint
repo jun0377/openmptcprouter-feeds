@@ -1,0 +1,1888 @@
+#!/usr/bin/lua
+--
+-- mptcp-endpoint: aggregate-mode MPTCP endpoint link health manager
+--
+-- 独立于 bootmode，仅在 global.global.mode=aggregate 时工作：
+--   * 读取常驻 tcp-probe 状态 /var/run/tcp-probe/status.jsonl
+--   * 按滑动窗口将链路分为 A/B/C/D 四级
+--   * A/B -> primary，C -> backup，D -> off
+--   * A/B 中按同类型相对基准排除明显落后链路（仅降为 backup）
+--   * 无健康主用时启用阶梯应急保底：C 级保留最多 emergency_c_count 条，
+--     全 D 级保留最多 emergency_d_count 条逃生链路
+--   * 新链路先 backup 试用；降级/升级带滞回
+--   * 不负责模式切换、不修改 mwan3 权重、不控制 tcp-probe
+--
+
+local cjson = require 'cjson'
+
+local TAG = 'mptcp-endpoint'
+local RUNDIR = '/var/run/mptcp-endpoint'
+local STATUS_FILE = RUNDIR .. '/status.json'
+local SNAP_FILE = RUNDIR .. '/snapshot'
+local EVENTS_FILE = RUNDIR .. '/events'
+local TRIGGER_FILE = RUNDIR .. '/trigger'
+local TCP_STATUS_FILE = '/var/run/tcp-probe/status.jsonl'
+local MULTIPATH_BIN = '/usr/bin/multipath'
+
+local TIER_ORDER = { A = 0, B = 1, C = 2, D = 3 }
+
+local state = {
+	managing = false,
+	initialized = false,
+	phase = 'idle',
+	history = {},
+	added_at = {},
+	seen = {},
+	pending = {},
+	prev_cs = {},
+	last_cause = {},
+	net_reconnects = {},
+	managed_ifaces = {},
+	known_devices = {},
+	forced_down = {},
+	force_off = {},
+	was_up = {},
+	ref_by_group = {},
+	relative_bad = {},
+	relative_latched = {},
+	relative_restored = {},
+	reference_for = {},
+	emergency_anchor = {},
+	global_degraded = false,
+	probe_grace = false,
+	all_down_since = nil,
+	tx_last_bytes = {},
+	tx_last_time = {},
+	tx_rate_mbps = {},
+	tx_samples = {},
+	rtt_base_samples = {},
+	last_message = nil,
+	last_links = {},
+	last_summaries = {},
+	snapshot = nil,
+	change_count = 0,
+}
+
+local function trim(s)
+	return tostring(s or ''):match('^%s*(.-)%s*$')
+end
+
+local function shq(s)
+	s = tostring(s or '')
+	return "'" .. s:gsub("'", "'\\''") .. "'"
+end
+
+local function exec(cmd)
+	local pp = io.popen(cmd .. ' 2>/dev/null', 'r')
+	if not pp then
+		return ''
+	end
+	local out = pp:read('*a') or ''
+	pp:close()
+	return out
+end
+
+local function log(msg)
+	local pp = io.popen('logger -t ' .. TAG, 'w')
+	if pp then
+		pp:write(tostring(msg) .. '\n')
+		pp:close()
+	end
+end
+
+local function sleep(sec)
+	sec = math.max(1, math.floor(tonumber(sec) or 1))
+	os.execute('sleep ' .. sec)
+end
+
+local function ensure_dir()
+	os.execute('mkdir -p ' .. shq(RUNDIR))
+end
+
+local function file_exists(path)
+	local f = io.open(path, 'r')
+	if f then
+		f:close()
+		return true
+	end
+	return false
+end
+
+-- 支持热插拔通知立即唤醒，否则按秒退避
+local function wait_sleep(sec)
+	sec = math.max(1, math.floor(tonumber(sec) or 1))
+	local waited = 0
+	while waited < sec do
+		if file_exists(TRIGGER_FILE) then
+			return
+		end
+		os.execute('sleep 1')
+		waited = waited + 1
+	end
+end
+
+local function write_atomic(path, content)
+	local tmp = path .. '.tmp.' .. tostring(os.time())
+	local f = io.open(tmp, 'w')
+	if not f then
+		return false
+	end
+	f:write(content)
+	f:close()
+	local ok = os.rename(tmp, path)
+	if not ok then
+		os.remove(tmp)
+	end
+	return ok and true or false
+end
+
+local function tonum(v)
+	if v == nil or v == cjson.null then
+		return nil
+	end
+	local n = tonumber(v)
+	if n == nil or n ~= n then
+		return nil
+	end
+	return n
+end
+
+local function clamp(v, lo, hi)
+	if v < lo then return lo end
+	if v > hi then return hi end
+	return v
+end
+
+local function calc_mos(rtt_ms, loss_pct)
+	local rtt = math.max(0, rtt_ms or 0)
+	local loss = clamp(loss_pct or 0, 0, 100)
+	local delay = rtt / 2
+	local id = 0.024 * delay + (delay > 177.3 and 0.11 * (delay - 177.3) or 0)
+	local ie = 95 * loss / (loss + 4.3)
+	local r = 93.2 - id - ie
+	if r <= 0 then return 1.0 end
+	if r >= 100 then return 4.5 end
+	local mos = 1 + 0.035 * r + r * (r - 60) * (100 - r) * 7e-6
+	return clamp(mos, 1.0, 4.5)
+end
+
+local function sysfs_exists(dev)
+	if not dev or dev == '' then return false end
+	local f = io.open('/sys/class/net/' .. dev .. '/flags', 'r')
+	if f then
+		f:close()
+		return true
+	end
+	return false
+end
+
+local function uci_get(key, default)
+	local v = trim(exec('uci -q get ' .. shq(key)))
+	if v == '' then
+		return default
+	end
+	return v
+end
+
+local function get_mode()
+	return trim(exec('uci -q get global.global.mode'))
+end
+
+local function is_tcp_transport()
+	local vpn = trim(exec('uci -q get openmptcprouter.settings.vpn'))
+	if vpn == '' then
+		vpn = 'selfvpn'
+	end
+	return vpn == 'selfvpn'
+end
+
+local function opt_bool(opts, key, default)
+	local v = opts[key]
+	if v == nil then return default end
+	v = tostring(v):lower()
+	if v == '1' or v == 'true' or v == 'on' or v == 'yes' then return true end
+	if v == '0' or v == 'false' or v == 'off' or v == 'no' or v == 'disabled' then return false end
+	return default
+end
+
+local function opt_int(opts, key, default, lo, hi)
+	local n = tonumber(opts[key])
+	if not n or n ~= n then n = default end
+	n = math.floor(n)
+	if lo and n < lo then n = lo end
+	if hi and n > hi then n = hi end
+	return n
+end
+
+local function opt_float(opts, key, default, lo, hi)
+	local n = tonumber(opts[key])
+	if not n or n ~= n then n = default end
+	if lo and n < lo then n = lo end
+	if hi and n > hi then n = hi end
+	return n
+end
+
+local function load_config()
+	local opts = {}
+	local raw = exec('uci -q show mptcp-endpoint')
+	for k, v in raw:gmatch("mptcp%-endpoint%.settings%.([%w_]+)='([^']*)'") do
+		opts[k] = v
+	end
+	local managed = {}
+	local list = opts.managed_interfaces or ''
+	for n in list:gmatch('%S+') do
+		managed[#managed + 1] = n
+	end
+	local cfg = {
+		enabled = opt_bool(opts, 'enabled', true),
+		interval = opt_int(opts, 'interval', 5, 1, 60),
+		window = opt_int(opts, 'window', 30, 5, 3600),
+		stale_after = opt_int(opts, 'stale_after', 10, 3, 600),
+		probation = opt_int(opts, 'probation', 180, 0, 3600),
+		promote_hold = opt_int(opts, 'promote_hold', 60, 0, 3600),
+		demote_hold = opt_int(opts, 'demote_hold', 30, 0, 3600),
+		bad_demote_hold = opt_int(opts, 'bad_demote_hold', 10, 0, 3600),
+		min_primary_links = opt_int(opts, 'min_primary_links', 2, 0, 16),
+		min_primary_sims = opt_int(opts, 'min_primary_sims', 2, 0, 16),
+		allow_promote_c = opt_bool(opts, 'allow_promote_c', false),
+		good_loss = opt_float(opts, 'good_loss', 2, 0, 100),
+		good_rtt = opt_float(opts, 'good_rtt', 100, 1, 5000),
+		good_jitter = opt_float(opts, 'good_jitter', 60, 0, 5000),
+		good_mos = opt_float(opts, 'good_mos', 2.5, 1, 5),
+		ok_loss = opt_float(opts, 'ok_loss', 4, 0, 100),
+		ok_rtt = opt_float(opts, 'ok_rtt', 200, 1, 5000),
+		ok_jitter = opt_float(opts, 'ok_jitter', 120, 0, 5000),
+		ok_mos = opt_float(opts, 'ok_mos', 2.0, 1, 5),
+		backup_loss = opt_float(opts, 'backup_loss', 10, 0, 100),
+		backup_rtt = opt_float(opts, 'backup_rtt', 400, 1, 5000),
+		backup_jitter = opt_float(opts, 'backup_jitter', 200, 0, 5000),
+		backup_mos = opt_float(opts, 'backup_mos', 1.5, 1, 5),
+		reconnect_bad_count = opt_int(opts, 'reconnect_bad_count', 2, 1, 100),
+		managed_list = managed,
+	}
+	-- 保证窗口至少覆盖 3 个决策周期，避免 interval>window 时窗口只剩 1 个样本
+	if cfg.window < cfg.interval * 3 then
+		cfg.window = cfg.interval * 3
+	end
+	local scope = tostring(opts.relative_scope or 'kind'):lower()
+	if scope ~= 'global' and scope ~= 'kind' and scope ~= 'off' then
+		scope = 'kind'
+	end
+	cfg.relative_scope = scope
+	cfg.relative_eval = opt_bool(opts, 'relative_eval', true) and scope ~= 'off'
+	cfg.relative_rtt_ratio = opt_float(opts, 'relative_rtt_ratio', 1.8, 0, 100)
+	cfg.relative_rtt_margin = opt_float(opts, 'relative_rtt_margin', 40, 0, 5000)
+	cfg.relative_loss_margin = opt_float(opts, 'relative_loss_margin', 3, 0, 100)
+	cfg.relative_jitter_ratio = opt_float(opts, 'relative_jitter_ratio', 2.0, 0, 100)
+	cfg.relative_jitter_margin = opt_float(opts, 'relative_jitter_margin', 25, 0, 5000)
+	cfg.relative_penalty_margin = opt_float(opts, 'relative_penalty_margin', 15, 0, 1000)
+	cfg.relative_use_good_floor = opt_bool(opts, 'relative_use_good_floor', true)
+	cfg.relative_release_hysteresis = opt_bool(opts, 'relative_release_hysteresis', true)
+	cfg.relative_guard = opt_bool(opts, 'relative_guard', true)
+	cfg.reference_sticky = opt_float(opts, 'reference_sticky', 6, 0, 1000)
+	cfg.reference_switch_margin = opt_float(opts, 'reference_switch_margin', 15, 0, 1000)
+	cfg.emergency_anchor = opt_bool(opts, 'emergency_anchor', true)
+	cfg.emergency_c_count = opt_int(opts, 'emergency_c_count', 2, 0, 16)
+	cfg.emergency_allow_d = opt_bool(opts, 'emergency_allow_d', true)
+	cfg.emergency_d_count = opt_int(opts, 'emergency_d_count', 1, 0, 16)
+	cfg.anchor_sticky = opt_float(opts, 'anchor_sticky', 10, 0, 1000)
+	cfg.probe_grace = opt_int(opts, 'probe_grace', 20, 0, 600)
+	cfg.load_aware = opt_bool(opts, 'load_aware', true)
+	cfg.load_window = opt_int(opts, 'load_window', 60, 10, 3600)
+	cfg.load_base_window = opt_int(opts, 'load_base_window', 600, 30, 7200)
+	cfg.load_min_samples = opt_int(opts, 'load_min_samples', 4, 2, 100)
+	cfg.load_min_queue_delay = opt_float(opts, 'load_min_queue_delay', 30, 0, 2000)
+	cfg.load_min_tx_kbps = opt_float(opts, 'load_min_tx_kbps', 500, 0, 1000000)
+	cfg.load_tx_peak_ratio = opt_float(opts, 'load_tx_peak_ratio', 0.4, 0, 1)
+	cfg.load_corr_min = opt_float(opts, 'load_corr_min', 0.5, -1, 1)
+	cfg.load_max_queue_delay = opt_float(opts, 'load_max_queue_delay', 250, 10, 5000)
+	return cfg
+end
+
+local function get_actual_roles()
+	local out = exec('ip mptcp endpoint show')
+	local map = {}
+	for line in out:gmatch('[^\r\n]+') do
+		local dev = line:match('dev%s+(%S+)')
+		if dev then
+			local role = 'primary'
+			if line:match('%f[%a]backup%f[%A]') then
+				role = 'backup'
+			end
+			if not map[dev] or role == 'primary' then
+				map[dev] = role
+			end
+		end
+	end
+	return map
+end
+
+local function role_cmd(role)
+	if role == 'primary' then return 'on' end
+	if role == 'backup' then return 'backup' end
+	return 'off'
+end
+
+local function change_role_raw(iface, dev, role, why)
+	if not dev or dev == '' then
+		log('skip role change: iface=' .. tostring(iface) .. ' device missing')
+		return false
+	end
+	if not sysfs_exists(dev) then
+		log(string.format('skip role change: iface=%s dev=%s not present (%s)', iface, dev, tostring(why)))
+		return false
+	end
+	local cmd = role_cmd(role)
+	local rc = os.execute(MULTIPATH_BIN .. ' ' .. shq(dev) .. ' ' .. cmd .. ' >/dev/null 2>&1')
+	local ok = (rc == 0 or rc == true)
+	if ok then
+		if state.managing then
+			state.change_count = (state.change_count or 0) + 1
+		end
+	else
+		log(string.format('multipath failed: iface=%s dev=%s role=%s (%s)', iface, dev, role, tostring(why)))
+		return false
+	end
+	log(string.format('role changed: iface=%s dev=%s -> %s (%s)', iface, dev, role, tostring(why)))
+	return true
+end
+
+local function snapshot_save(map)
+	local lines = {}
+	for iface, info in pairs(map) do
+		lines[#lines + 1] = string.format('%s|%s|%s', iface, info.device or '', info.role or 'off')
+	end
+	table.sort(lines)
+	return write_atomic(SNAP_FILE, table.concat(lines, '\n') .. '\n')
+end
+
+local function snapshot_load()
+	local f = io.open(SNAP_FILE, 'r')
+	if not f then return nil end
+	local map = {}
+	local any = false
+	for line in f:lines() do
+		local iface, dev, role = line:match('^([^|]+)|([^|]*)|([^|]+)$')
+		if iface and iface ~= '' then
+			map[iface] = { device = dev or '', role = role or 'off' }
+			any = true
+		end
+	end
+	f:close()
+	if not any then return nil end
+	return map
+end
+
+local function discard_snapshot(reason)
+	if state.snapshot or file_exists(SNAP_FILE) then
+		log('discard endpoint snapshot (' .. tostring(reason) .. ')')
+	end
+	os.remove(SNAP_FILE)
+	state.snapshot = nil
+end
+
+local function restore_snapshot(reason)
+	local snap = state.snapshot or snapshot_load()
+	if not snap then
+		return
+	end
+	local mode = get_mode()
+	if mode ~= 'aggregate' then
+		discard_snapshot('restore skipped, mode=' .. tostring(mode))
+		return
+	end
+	log('restore endpoint snapshot (' .. tostring(reason) .. ')')
+	local actual = get_actual_roles()
+	local names = {}
+	for iface in pairs(snap) do names[#names + 1] = iface end
+	table.sort(names)
+	for _, iface in ipairs(names) do
+		local info = snap[iface]
+		local dev = info.device or ''
+		if dev ~= '' and sysfs_exists(dev) then
+			local want = info.role or 'off'
+			local cur = actual[dev] or 'off'
+			if cur ~= want then
+				change_role_raw(iface, dev, want, 'restore')
+			end
+		end
+	end
+	os.remove(SNAP_FILE)
+	state.snapshot = nil
+end
+
+local function is_managed_iface(iface, cfg)
+	if not iface or iface == '' then return false end
+	local allowed = false
+	if #cfg.managed_list > 0 then
+		for _, name in ipairs(cfg.managed_list) do
+			if name == iface then
+				allowed = true
+				break
+			end
+		end
+	else
+		if iface:match('^sim%d+$') or iface:match('^wan%d*$') then
+			allowed = true
+		end
+	end
+	if not allowed then return false end
+	if uci_get('network.' .. iface, '') ~= 'interface' then return false end
+	local mp = uci_get('network.' .. iface .. '.multipath', '')
+	if mp ~= 'on' and mp ~= 'master' and mp ~= 'backup' then
+		return false
+	end
+	return true
+end
+
+local function parse_status()
+	if not file_exists(TCP_STATUS_FILE) then
+		return nil
+	end
+	local f = io.open(TCP_STATUS_FILE, 'r')
+	if not f then return nil end
+	local map = {}
+	for line in f:lines() do
+		line = trim(line)
+		if line ~= '' then
+			local ok, obj = pcall(cjson.decode, line)
+			if ok and type(obj) == 'table' and type(obj.name) == 'string' then
+				map[obj.name] = obj
+			end
+		end
+	end
+	f:close()
+	return map
+end
+
+local function count_fresh(status, cfg, now)
+	local n = 0
+	if not status then return 0 end
+	for _, st in pairs(status) do
+		local ts = tonum(st.ts)
+		if ts and (now - ts) <= cfg.stale_after then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+local function get_device(iface, st)
+	if st and type(st.device) == 'string' and st.device ~= '' then
+		return st.device
+	end
+	if state.known_devices[iface] and state.known_devices[iface] ~= '' then
+		return state.known_devices[iface]
+	end
+	if state.snapshot and state.snapshot[iface] and state.snapshot[iface].device ~= '' then
+		return state.snapshot[iface].device
+	end
+	local raw = exec('ifstatus ' .. shq(iface))
+	if raw ~= '' then
+		local ok, obj = pcall(cjson.decode, raw)
+		if ok and type(obj) == 'table' then
+			if type(obj.l3_device) == 'string' and obj.l3_device ~= '' then
+				return obj.l3_device
+			end
+			if type(obj.device) == 'string' and obj.device ~= '' then
+				return obj.device
+			end
+		end
+	end
+	local dev = uci_get('network.' .. iface .. '.ifname', '')
+	if dev == '' then
+		dev = uci_get('network.' .. iface .. '.device', '')
+	end
+	if dev ~= '' and not dev:match('^/') then
+		return dev
+	end
+	return nil
+end
+
+local function classify_error(err)
+	local e = tostring(err or ''):lower()
+	if e == '' then return '-' end
+	if e:find('pong timeout', 1, true) or e:find('connect timeout', 1, true) or
+		e:find('hello timeout', 1, true) or e:find('connection closed', 1, true) or
+		e:find('recv:', 1, true) or e:find('send:', 1, true) or e:find('connect:', 1, true) or
+		e:find('network is unreachable', 1, true) or e:find('no route to host', 1, true) or
+		e:find('host is unreachable', 1, true) or e:find('connection timed out', 1, true) or
+		e:find('connection reset by peer', 1, true) or e:find('broken pipe', 1, true) then
+		if e:find('connection refused', 1, true) then return 'other' end
+		return 'network'
+	end
+	if e:find('peer closed', 1, true) or e:find('invalid ', 1, true) or
+		e:find('bind ', 1, true) or e:find('socket:', 1, true) or e:find('epoll', 1, true) or
+		e:find('expected hello_ack', 1, true) or e:find('buffer overflow', 1, true) or
+		e:find('initializing', 1, true) then
+		return 'other'
+	end
+	return 'unknown'
+end
+
+local function classify_metrics(loss, rtt, jitter, mos, cfg)
+	if loss <= cfg.good_loss and rtt <= cfg.good_rtt and jitter <= cfg.good_jitter and mos >= cfg.good_mos then
+		return 'A'
+	end
+	if loss <= cfg.ok_loss and rtt <= cfg.ok_rtt and jitter <= cfg.ok_jitter and mos >= cfg.ok_mos then
+		return 'B'
+	end
+	if loss <= cfg.backup_loss and rtt <= cfg.backup_rtt and jitter <= cfg.backup_jitter and mos >= cfg.backup_mos then
+		return 'C'
+	end
+	return 'D'
+end
+
+local function penalty(loss, rtt, jitter, mos)
+	return loss * 3 + rtt * 0.05 + jitter * 0.1 - mos * 8
+end
+
+local function get_up_interfaces()
+	local raw = exec('ubus call network.interface dump')
+	if raw == '' then
+		return nil
+	end
+	local ok, obj = pcall(cjson.decode, raw)
+	if not ok or type(obj) ~= 'table' or type(obj.interface) ~= 'table' then
+		return nil
+	end
+	local map = {}
+	for _, info in ipairs(obj.interface) do
+		local name = info.interface
+		if type(name) == 'string' and name ~= '' and info.up == true then
+			local dev = info.l3_device
+			if type(dev) ~= 'string' or dev == '' then
+				dev = info.device
+			end
+			if type(dev) == 'string' and dev ~= '' then
+				map[name] = dev
+			end
+		end
+	end
+	return map
+end
+
+local function build_links(cfg, status)
+	local up_map = get_up_interfaces()
+	local up_known = (up_map ~= nil)
+	up_map = up_map or {}
+	local names = {}
+	for name, st in pairs(status or {}) do
+		if is_managed_iface(name, cfg) then
+			names[name] = true
+		end
+	end
+	for name in pairs(state.managed_ifaces) do
+		names[name] = true
+	end
+	-- 链路上线但 tcp-probe 尚未生成状态行时也要发现它
+	for name in pairs(up_map) do
+		if is_managed_iface(name, cfg) then
+			names[name] = true
+		end
+	end
+	local links = {}
+	for name in pairs(names) do
+		local st = status and status[name] or nil
+		local up_dev = up_map[name]
+		local iface_up = nil
+		if up_known then
+			iface_up = (up_dev ~= nil)
+		end
+		local info = {
+			name = name,
+			st = st,
+			has_status = st ~= nil,
+			interface_up = iface_up,
+			present = (st ~= nil) or (iface_up == true),
+		}
+		local dev = get_device(name, st)
+		if (not dev or dev == '') and up_dev then
+			dev = up_dev
+		end
+		if dev then
+			info.device = dev
+			state.known_devices[name] = dev
+		end
+		links[name] = info
+	end
+	return links
+end
+
+local function ensure_snapshot_for_links(cfg, links)
+	if state.snapshot then
+		return
+	end
+	local existing = snapshot_load()
+	if existing then
+		state.snapshot = existing
+		log('reuse existing endpoint snapshot')
+		return
+	end
+	local actual = get_actual_roles()
+	local snap = {}
+	local count = 0
+	for iface, info in pairs(links) do
+		local dev = info.device or ''
+		local role = 'off'
+		if dev ~= '' and actual[dev] then
+			role = actual[dev]
+		end
+		snap[iface] = { device = dev, role = role }
+		count = count + 1
+	end
+	state.snapshot = snap
+	snapshot_save(snap)
+	log('captured endpoint snapshot, links=' .. count)
+end
+
+local function reset_link_state()
+	state.initialized = false
+	state.history = {}
+	state.added_at = {}
+	state.seen = {}
+	state.pending = {}
+	state.prev_cs = {}
+	state.last_cause = {}
+	state.net_reconnects = {}
+	state.forced_down = {}
+	state.force_off = {}
+	state.was_up = {}
+	state.ref_by_group = {}
+	state.relative_bad = {}
+	state.relative_latched = {}
+	state.relative_restored = {}
+	state.reference_for = {}
+	state.emergency_anchor = {}
+	state.global_degraded = false
+	state.probe_grace = false
+	state.all_down_since = nil
+	state.tx_last_bytes = {}
+	state.tx_last_time = {}
+	state.tx_rate_mbps = {}
+	state.tx_samples = {}
+	state.rtt_base_samples = {}
+	state.last_message = nil
+	state.last_links = {}
+	state.last_summaries = {}
+end
+
+local function reset_all_state()
+	state.managing = false
+	state.phase = 'idle'
+	state.snapshot = nil
+	state.managed_ifaces = {}
+	state.change_count = 0
+	reset_link_state()
+end
+
+local function prune_history(iface, cfg, now)
+	local hist = state.history[iface] or {}
+	local cutoff = now - cfg.window
+	local i = 1
+	while i <= #hist and hist[i].time < cutoff do
+		i = i + 1
+	end
+	if i > 1 then
+		local kept = {}
+		for j = i, #hist do kept[#kept + 1] = hist[j] end
+		hist = kept
+	end
+	state.history[iface] = hist
+	return hist
+end
+
+local function forced_down_active(iface, cfg, now)
+	local ts = state.forced_down[iface]
+	if not ts then
+		return false
+	end
+	if (now - ts) <= math.max(30, cfg.stale_after * 3) then
+		return true
+	end
+	state.forced_down[iface] = nil
+	return false
+end
+
+local function read_tx_bytes(dev)
+	if not dev or dev == '' then return nil end
+	local f = io.open('/sys/class/net/' .. dev .. '/statistics/tx_bytes', 'r')
+	if not f then return nil end
+	local line = f:read('*l')
+	f:close()
+	return tonum(line)
+end
+
+local function reset_load_tracking(iface)
+	state.tx_last_bytes[iface] = nil
+	state.tx_last_time[iface] = nil
+	state.tx_rate_mbps[iface] = nil
+	state.tx_samples[iface] = {}
+	state.rtt_base_samples[iface] = {}
+end
+
+local function update_load_tracking(iface, dev, cfg, now, rtt)
+	if not cfg.load_aware then return end
+	if dev and dev ~= '' then
+		local bytes = read_tx_bytes(dev)
+		local prev = state.tx_last_bytes[iface]
+		local prev_t = state.tx_last_time[iface]
+		if bytes and prev and prev_t and now > prev_t and bytes >= prev then
+			local mbps = (bytes - prev) * 8 / (now - prev_t) / 1e6
+			state.tx_rate_mbps[iface] = mbps
+			local entries = state.tx_samples[iface] or {}
+			entries[#entries + 1] = { t = now, tx = mbps, rtt = rtt }
+			local cutoff = now - cfg.load_window
+			local kept = {}
+			for _, e in ipairs(entries) do
+				if e.t >= cutoff then kept[#kept + 1] = e end
+			end
+			state.tx_samples[iface] = kept
+		end
+		if bytes then
+			state.tx_last_bytes[iface] = bytes
+			state.tx_last_time[iface] = now
+		end
+	end
+	if rtt then
+		local base = state.rtt_base_samples[iface] or {}
+		base[#base + 1] = { t = now, rtt = rtt }
+		local cutoff = now - cfg.load_base_window
+		local kept = {}
+		for _, e in ipairs(base) do
+			if e.t >= cutoff then kept[#kept + 1] = e end
+		end
+		state.rtt_base_samples[iface] = kept
+	end
+end
+
+local function get_base_rtt(iface)
+	local base = state.rtt_base_samples[iface] or {}
+	local min_rtt = nil
+	for _, e in ipairs(base) do
+		if not min_rtt or e.rtt < min_rtt then min_rtt = e.rtt end
+	end
+	return min_rtt
+end
+
+local function get_load_corr(iface)
+	local entries = state.tx_samples[iface] or {}
+	if #entries == 0 then return nil end
+	local n = #entries
+	local sx, sy = 0, 0
+	for _, e in ipairs(entries) do
+		sx = sx + e.tx
+		sy = sy + e.rtt
+	end
+	local mx, my = sx / n, sy / n
+	local vx, vy, cov = 0, 0, 0
+	for _, e in ipairs(entries) do
+		local dx, dy = e.tx - mx, e.rtt - my
+		vx = vx + dx * dx
+		vy = vy + dy * dy
+		cov = cov + dx * dy
+	end
+	if vx <= 1e-9 or vy <= 1e-9 then return nil end
+	return cov / math.sqrt(vx * vy)
+end
+
+local function sample_link(iface, info, cfg, now)
+	local st = info.st
+	local sample = {
+		time = now,
+		down = false,
+		state = 'missing',
+		reason = '',
+	}
+	if not st then
+		sample.down = true
+		sample.reason = 'missing'
+	else
+		local ts = tonum(st.ts)
+		local state_str = tostring(st.state or 'unknown')
+		if st.unprobeable == true then
+			sample.down = true
+			sample.state = 'unprobeable'
+			sample.reason = 'unprobeable'
+		elseif not ts or (now - ts) > cfg.stale_after then
+			sample.down = true
+			sample.state = 'stale'
+			sample.reason = 'stale'
+		elseif state_str == 'down' then
+			sample.down = true
+			sample.state = 'down'
+			sample.reason = 'down'
+		elseif state_str ~= 'up' and state_str ~= 'degraded' then
+			sample.down = true
+			sample.state = state_str
+			sample.reason = 'state_' .. state_str
+		else
+			local rtt = tonum(st.rtt_ewma_ms)
+			if rtt == nil then rtt = tonum(st.rtt_ms) end
+			local jitter = tonum(st.jitter_ms)
+			local loss = tonum(st.loss_pct)
+			if rtt == nil or jitter == nil or loss == nil then
+				sample.down = true
+				sample.state = state_str
+				sample.reason = 'no_metrics'
+			else
+				sample.down = false
+				sample.state = state_str
+				sample.rtt = rtt
+				sample.jitter = jitter
+				sample.loss = loss
+				sample.mos = calc_mos(rtt, loss)
+				sample.degraded = (state_str == 'degraded')
+			end
+		end
+
+		-- 网络原因重连统计
+		local srv = nil
+		if type(st.servers) == 'table' then
+			srv = st.servers[1]
+		end
+		if type(srv) == 'table' then
+			local err = srv.error
+			if type(err) == 'string' and err ~= '' then
+				local cause = classify_error(err)
+				if cause ~= '-' then
+					state.last_cause[iface] = cause
+				end
+			end
+			local cs = tonum(srv.connected_since)
+			if cs and cs > 0 then
+				local prev = state.prev_cs[iface]
+				if prev and prev > 0 and cs ~= prev then
+					if state.last_cause[iface] == 'network' then
+						local list = state.net_reconnects[iface] or {}
+						list[#list + 1] = now
+						state.net_reconnects[iface] = list
+						log('network reconnect recorded: iface=' .. iface)
+					end
+					state.last_cause[iface] = nil
+				end
+				state.prev_cs[iface] = cs
+			end
+		end
+	end
+
+	-- 热插拔 down 事件或 ifstatus 明确 down 时立即视为离线
+	if forced_down_active(iface, cfg, now) then
+		sample.down = true
+		sample.state = 'down'
+		sample.reason = 'event_down'
+		sample.rtt = nil
+		sample.jitter = nil
+		sample.loss = nil
+		sample.mos = nil
+	elseif info.interface_up == false and not sample.down then
+		sample.down = true
+		sample.state = 'down'
+		sample.reason = 'interface_down'
+		sample.rtt = nil
+		sample.jitter = nil
+		sample.loss = nil
+		sample.mos = nil
+	end
+
+	if sample.down and (sample.reason == 'down' or sample.reason == 'event_down'
+		or sample.reason == 'interface_down' or sample.reason == 'unprobeable') then
+		reset_load_tracking(iface)
+	elseif not sample.down and sample.rtt then
+		update_load_tracking(iface, info.device, cfg, now, sample.rtt)
+	end
+
+	local hist = state.history[iface] or {}
+	hist[#hist + 1] = sample
+	state.history[iface] = hist
+	prune_history(iface, cfg, now)
+
+	-- 清理窗口外的重连时间
+	local reconn = state.net_reconnects[iface] or {}
+	local kept = {}
+	local cutoff = now - cfg.window
+	for _, ts in ipairs(reconn) do
+		if ts >= cutoff then kept[#kept + 1] = ts end
+	end
+	state.net_reconnects[iface] = kept
+	return sample
+end
+
+local function evaluate_tier(iface, cfg, now)
+	local hist = prune_history(iface, cfg, now)
+	if #hist == 0 then
+		return { tier = 'D', state = 'missing', reason = 'no_data', down = true }
+	end
+	local latest = hist[#hist]
+	if latest.down then
+		return {
+			tier = 'D',
+			state = latest.state or 'down',
+			reason = latest.reason or 'down',
+			down = true,
+		}
+	end
+
+	local n = 0
+	local down_count = 0
+	local rtt_sum, jitter_sum, loss_sum, mos_sum = 0, 0, 0, 0
+	for _, s in ipairs(hist) do
+		if s.down then
+			down_count = down_count + 1
+		else
+			n = n + 1
+			rtt_sum = rtt_sum + (s.rtt or 0)
+			jitter_sum = jitter_sum + (s.jitter or 0)
+			loss_sum = loss_sum + (s.loss or 0)
+			mos_sum = mos_sum + (s.mos or 1)
+		end
+	end
+	if n == 0 then
+		return { tier = 'D', state = latest.state or 'down', reason = 'no_up_samples', down = true }
+	end
+
+	local rtt = rtt_sum / n
+	local jitter = jitter_sum / n
+	local loss = loss_sum / n
+	local mos = mos_sum / n
+	local reconn = state.net_reconnects[iface] or {}
+
+	-- 业务负载导致 RTT 升高的识别：仅使用共有 RTT 与设备 tx_bytes 速率
+	local base_rtt = nil
+	local queue_delay = nil
+	local load_corr = nil
+	local load_suspected = false
+	local rtt_eff = rtt
+	local mos_eff = mos
+	local tx_rate = state.tx_rate_mbps[iface]
+	if cfg.load_aware then
+		base_rtt = get_base_rtt(iface)
+		if base_rtt then
+			queue_delay = math.max(0, rtt - base_rtt)
+		end
+		local entries = state.tx_samples[iface] or {}
+		local tx_peak = nil
+		for _, e in ipairs(entries) do
+			if not tx_peak or e.tx > tx_peak then tx_peak = e.tx end
+		end
+		if #entries >= cfg.load_min_samples then
+			load_corr = get_load_corr(iface)
+		end
+		local tx_active = false
+		if tx_rate and tx_rate * 1000 >= cfg.load_min_tx_kbps
+			and tx_peak and tx_peak > 0
+			and tx_rate >= tx_peak * cfg.load_tx_peak_ratio then
+			tx_active = true
+		end
+		local env_bad = latest.degraded or (down_count > 0) or (#reconn > 0)
+			or loss > cfg.good_loss or jitter > cfg.good_jitter
+			or (queue_delay and queue_delay > cfg.load_max_queue_delay)
+		if base_rtt and queue_delay and queue_delay >= cfg.load_min_queue_delay
+			and tx_active and not env_bad then
+			local corr_support = (load_corr == nil) or (load_corr >= cfg.load_corr_min)
+			if corr_support then
+				load_suspected = true
+			end
+		end
+		if load_suspected then
+			rtt_eff = base_rtt
+			mos_eff = calc_mos(rtt_eff, loss)
+		end
+	end
+
+	local tier = classify_metrics(loss, rtt_eff, jitter, mos_eff, cfg)
+	local reason = ''
+
+	if latest.degraded and (tier == 'A' or tier == 'B') then
+		tier = 'C'
+		reason = 'degraded'
+	end
+	if down_count > 0 and tier == 'A' then
+		tier = 'B'
+		reason = 'recent_down'
+	end
+
+	if #reconn >= cfg.reconnect_bad_count then
+		tier = 'D'
+		reason = 'network_reconnect'
+	elseif #reconn > 0 and tier == 'A' then
+		tier = 'B'
+		reason = 'network_reconnect'
+	end
+
+	return {
+		tier = tier,
+		state = latest.state or 'up',
+		reason = reason,
+		down = false,
+		rtt = rtt_eff,
+		rtt_actual = rtt,
+		jitter = jitter,
+		loss = loss,
+		mos = mos_eff,
+		mos_actual = mos,
+		load_suspected = load_suspected,
+		base_rtt = base_rtt,
+		queue_delay = queue_delay,
+		load_corr = load_corr,
+		tx_rate_mbps = tx_rate,
+		reconnects = #reconn,
+		down_count = down_count,
+		penalty = penalty(loss, rtt_eff, jitter, mos_eff),
+	}
+end
+
+local function prepare_management(cfg, status, now)
+	local links = build_links(cfg, status or {})
+	ensure_snapshot_for_links(cfg, links)
+	reset_link_state()
+	state.managed_ifaces = {}
+	for iface in pairs(links) do
+		state.managed_ifaces[iface] = true
+	end
+	state.managing = true
+	state.phase = 'managing'
+	state.change_count = 0
+	local count = 0
+	for _ in pairs(links) do count = count + 1 end
+	log('start aggregate endpoint management, links=' .. tostring(count))
+	return links
+end
+
+local function link_currently_up(iface, info, cfg, now)
+	if forced_down_active(iface, cfg, now) then
+		return false
+	end
+	if info.interface_up == false then
+		return false
+	end
+	if info.interface_up == true then
+		return true
+	end
+	local hist = state.history[iface]
+	local latest = hist and hist[#hist]
+	return (info.has_status and latest and not latest.down) and true or false
+end
+
+local function iface_group(iface)
+	local prefix = tostring(iface or ''):gsub('%d+$', '')
+	if prefix == '' then return 'other' end
+	return prefix
+end
+
+local function summary_better(sa, sb, a, b)
+	local ta = TIER_ORDER[sa.tier] or 3
+	local tb = TIER_ORDER[sb.tier] or 3
+	if ta ~= tb then return ta < tb end
+	local pa = tonumber(sa.penalty) or 1e12
+	local pb = tonumber(sb.penalty) or 1e12
+	if pa ~= pb then return pa < pb end
+	return tostring(a) < tostring(b)
+end
+
+local function is_relative_bad(s, ref, cfg, strict)
+	if not s or not ref then return false end
+	if not s.rtt or not s.loss or not s.jitter or not ref.rtt or not ref.loss or not ref.jitter then
+		return false
+	end
+	local factor = strict and 0.5 or 1.0
+	local rtt_lim = ref.rtt * cfg.relative_rtt_ratio + cfg.relative_rtt_margin * factor
+	local loss_lim = ref.loss + cfg.relative_loss_margin * factor
+	local jitter_lim = ref.jitter * cfg.relative_jitter_ratio + cfg.relative_jitter_margin * factor
+	if cfg.relative_use_good_floor then
+		rtt_lim = math.max(rtt_lim, cfg.good_rtt)
+		loss_lim = math.max(loss_lim, cfg.good_loss)
+		jitter_lim = math.max(jitter_lim, cfg.good_jitter)
+	end
+	if s.rtt > rtt_lim then
+		return true, 'rtt'
+	end
+	if s.loss > loss_lim then
+		return true, 'loss'
+	end
+	if s.jitter > jitter_lim then
+		return true, 'jitter'
+	end
+	local sp = tonumber(s.penalty) or 0
+	local rp = tonumber(ref.penalty) or 0
+	if sp > rp + cfg.relative_penalty_margin * factor then
+		return true, 'penalty'
+	end
+	return false, nil
+end
+
+local function collect_anchor_candidates(links, summaries, probation, forced)
+	local normal, fallback = {}, {}
+	local names = {}
+	for iface in pairs(links) do names[#names + 1] = iface end
+	table.sort(names)
+	for _, iface in ipairs(names) do
+		local info = links[iface]
+		local s = summaries[iface]
+		if info and info.present and not forced[iface] and s and not s.down
+			and info.device and sysfs_exists(info.device) then
+			if probation[iface] then
+				fallback[#fallback + 1] = iface
+			else
+				normal[#normal + 1] = iface
+			end
+		end
+	end
+	local list = (#normal > 0) and normal or fallback
+	table.sort(list, function(a, b)
+		return summary_better(summaries[a], summaries[b], a, b)
+	end)
+	return list
+end
+
+local function apply_cycle(cfg, status, now)
+	local links = build_links(cfg, status)
+	for iface in pairs(links) do
+		state.managed_ifaces[iface] = true
+	end
+	ensure_snapshot_for_links(cfg, links)
+
+	local initial_run = not state.initialized
+	if initial_run then
+		for iface in pairs(links) do
+			state.added_at[iface] = 0
+			state.seen[iface] = true
+		end
+		state.initialized = true
+	else
+		for iface, info in pairs(links) do
+			if info.present and not state.seen[iface] then
+				state.added_at[iface] = now
+				state.seen[iface] = true
+				-- 运行中新增链路补记原始 endpoint 角色到快照
+				if state.snapshot and not state.snapshot[iface] and info.device then
+					local actual = get_actual_roles()
+					state.snapshot[iface] = {
+						device = info.device,
+						role = actual[info.device] or 'off',
+					}
+					snapshot_save(state.snapshot)
+				end
+				log('new link enters probation: ' .. iface)
+			end
+		end
+	end
+
+	for iface, info in pairs(links) do
+		sample_link(iface, info, cfg, now)
+	end
+
+	-- 链路上/下线状态变化处理
+	for iface, info in pairs(links) do
+		local cur_up = link_currently_up(iface, info, cfg, now)
+		if initial_run then
+			state.was_up[iface] = cur_up
+		else
+			local was = state.was_up[iface]
+			if cur_up and was == false then
+				-- 链路上线：进入试用期，先作为 backup，避免直接成为 primary
+				state.added_at[iface] = now
+				state.seen[iface] = true
+				state.pending[iface] = nil
+				state.force_off[iface] = nil
+				log('link up, enter probation: ' .. iface)
+			elseif (not cur_up) and was == true then
+				-- 链路离线：取消待执行升级并立即准备移除 endpoint
+				state.pending[iface] = nil
+				state.force_off[iface] = now
+				log('link down: ' .. iface)
+			end
+			state.was_up[iface] = cur_up
+		end
+	end
+
+	local summaries = {}
+	local desired = {}
+	local probation = {}
+	local forced = {}
+	local ranked_c = {}
+	local relative_bad = {}
+	local relative_restored = {}
+	local reference_for = {}
+	local emergency_anchor = {}
+	local global_degraded = false
+	local prev_emergency = state.emergency_anchor or {}
+
+	for iface, info in pairs(links) do
+		local s = evaluate_tier(iface, cfg, now)
+		summaries[iface] = s
+		local added = state.added_at[iface] or 0
+		local in_prob = (added > 0 and (now - added) < cfg.probation)
+		local is_forced_off = (state.force_off[iface] ~= nil) or forced_down_active(iface, cfg, now)
+		probation[iface] = in_prob
+		forced[iface] = is_forced_off
+		if is_forced_off then
+			desired[iface] = 'off'
+		elseif in_prob then
+			desired[iface] = 'backup'
+		elseif s.tier == 'A' or s.tier == 'B' then
+			desired[iface] = 'primary'
+		elseif s.tier == 'C' then
+			desired[iface] = 'backup'
+		else
+			desired[iface] = 'off'
+		end
+		if s.tier == 'C' and not in_prob and not is_forced_off and info.device and not s.down then
+			ranked_c[#ranked_c + 1] = iface
+		end
+	end
+
+	table.sort(ranked_c, function(a, b)
+		return summary_better(summaries[a], summaries[b], a, b)
+	end)
+
+	local function count_primary()
+		local links_n, sims_n = 0, 0
+		for iface, role in pairs(desired) do
+			if role == 'primary' then
+				links_n = links_n + 1
+				if iface:match('^sim') then sims_n = sims_n + 1 end
+			end
+		end
+		return links_n, sims_n
+	end
+
+	-- ── 第二层：同类型相对基准判定 ──────────────────────────────────────
+	-- 仅对 A/B 级、非试用期、非 down 的候选链路生效；相对落后者降为 backup
+	if cfg.relative_eval then
+		local groups = {}
+		local eligible_rel = {}
+		for iface, info in pairs(links) do
+			local s = summaries[iface]
+			if info.present and not forced[iface] and not probation[iface]
+				and s and not s.down and (s.tier == 'A' or s.tier == 'B') then
+				eligible_rel[iface] = true
+				local key = (cfg.relative_scope == 'global') and 'global' or iface_group(iface)
+				if not groups[key] then groups[key] = {} end
+				groups[key][#groups[key] + 1] = iface
+			end
+		end
+		for iface in pairs(state.relative_latched) do
+			if not eligible_rel[iface] then state.relative_latched[iface] = nil end
+		end
+		local group_keys = {}
+		for key in pairs(groups) do group_keys[#group_keys + 1] = key end
+		table.sort(group_keys)
+		local next_refs = {}
+		local ref_margin = math.max(cfg.reference_sticky or 0, cfg.reference_switch_margin or 0)
+		for _, key in ipairs(group_keys) do
+			local members = groups[key]
+			table.sort(members, function(a, b)
+				return summary_better(summaries[a], summaries[b], a, b)
+			end)
+			local best = members[1]
+			local chosen = best
+			local prev = state.ref_by_group and state.ref_by_group[key]
+			if prev then
+				local prev_ok = false
+				for _, n in ipairs(members) do
+					if n == prev then prev_ok = true; break end
+				end
+				if prev_ok then
+					local sp, sb = summaries[prev], summaries[best]
+					if sp.tier == sb.tier
+						and (tonumber(sp.penalty) or 0) <= (tonumber(sb.penalty) or 0) + ref_margin then
+						chosen = prev
+					end
+				end
+			end
+			next_refs[key] = chosen
+			local ref_s = summaries[chosen]
+			for _, n in ipairs(members) do
+				reference_for[n] = chosen
+				if n == chosen then
+					state.relative_latched[n] = nil
+				else
+					local bad, why
+					if cfg.relative_release_hysteresis and state.relative_latched[n] then
+						bad, why = is_relative_bad(summaries[n], ref_s, cfg, true)
+						if not bad then state.relative_latched[n] = nil end
+					else
+						bad, why = is_relative_bad(summaries[n], ref_s, cfg, false)
+						if bad and cfg.relative_release_hysteresis then
+							state.relative_latched[n] = true
+						end
+					end
+					if bad then
+						relative_bad[n] = true
+						desired[n] = 'backup'
+						log(string.format(
+							'relative demote: iface=%s ref=%s why=%s penalty=%.2f ref_penalty=%.2f',
+							n, chosen, tostring(why),
+							tonumber(summaries[n].penalty) or 0,
+							tonumber(ref_s.penalty) or 0))
+					end
+				end
+			end
+		end
+		state.ref_by_group = next_refs
+
+		-- 相对降级不得破坏最小主用链路 / SIM 保底：优先恢复 penalty 最好的 A/B 链路
+		if cfg.relative_guard then
+			local p_links, p_sims = count_primary()
+			local cands = {}
+			for iface in pairs(relative_bad) do cands[#cands + 1] = iface end
+			table.sort(cands, function(a, b)
+				return summary_better(summaries[a], summaries[b], a, b)
+			end)
+			for _, n in ipairs(cands) do
+				if p_links >= cfg.min_primary_links and p_sims >= cfg.min_primary_sims then
+					break
+				end
+				if desired[n] == 'backup' and not forced[n] and not probation[n]
+					and summaries[n] and not summaries[n].down then
+					desired[n] = 'primary'
+					relative_restored[n] = true
+					p_links = p_links + 1
+					if n:match('^sim') then p_sims = p_sims + 1 end
+					log('relative guard restore: iface=' .. n)
+				end
+			end
+		end
+	else
+		state.ref_by_group = {}
+		state.relative_latched = {}
+	end
+
+	local anchor_candidates = collect_anchor_candidates(links, summaries, probation, forced)
+	if #anchor_candidates > 0 then
+		local best_s = summaries[anchor_candidates[1]]
+		local has_healthy_primary = false
+		for iface, role in pairs(desired) do
+			if role == 'primary' and summaries[iface]
+				and (summaries[iface].tier == 'A' or summaries[iface].tier == 'B') then
+				has_healthy_primary = true
+				break
+			end
+		end
+		if not has_healthy_primary and (best_s.tier == 'C' or best_s.tier == 'D') then
+			global_degraded = true
+		end
+	end
+
+	-- ── 第三层：全链路劣化阶梯应急保底 ──────────────────────────────────
+	-- 没有任何主用时：C 级保留最多 emergency_c_count 条，全 D 级保留最多 emergency_d_count 条
+	if #anchor_candidates > 0 and cfg.anchor_sticky > 0 then
+		local best_s = summaries[anchor_candidates[1]]
+		local prev_list = {}
+		for iface in pairs(prev_emergency) do prev_list[#prev_list + 1] = iface end
+		table.sort(prev_list)
+		local keep = {}
+		for _, n in ipairs(prev_list) do
+			local in_cands = false
+			for _, m in ipairs(anchor_candidates) do
+				if m == n then in_cands = true; break end
+			end
+			if in_cands then
+				local ns = summaries[n]
+				if ns and ns.tier == best_s.tier
+					and (tonumber(ns.penalty) or 0) <= (tonumber(best_s.penalty) or 0) + cfg.anchor_sticky then
+					keep[#keep + 1] = n
+				end
+			end
+		end
+		if #keep > 0 then
+			local reordered = {}
+			for _, n in ipairs(keep) do reordered[#reordered + 1] = n end
+			for _, n in ipairs(anchor_candidates) do
+				local exists = false
+				for _, k in ipairs(keep) do if k == n then exists = true; break end end
+				if not exists then reordered[#reordered + 1] = n end
+			end
+			anchor_candidates = reordered
+		end
+	end
+
+	if cfg.emergency_anchor then
+		local p_links = count_primary()
+		if p_links == 0 and #anchor_candidates > 0 then
+			local best = anchor_candidates[1]
+			local best_s = summaries[best]
+			local anchor_tier = best_s.tier or 'D'
+			local max_pick = 0
+			if anchor_tier == 'C' then
+				max_pick = cfg.emergency_c_count
+			elseif anchor_tier == 'D' then
+				if cfg.emergency_allow_d then
+					max_pick = cfg.emergency_d_count
+				end
+			else
+				-- A/B 仅在试用期等没有 primary 的情况下才会进入这里，保留最佳一条
+				max_pick = 1
+			end
+			local picked = {}
+			if max_pick > 0 then
+				for _, n in ipairs(anchor_candidates) do
+					if #picked >= max_pick then break end
+					local s = summaries[n]
+					if anchor_tier == 'C' and s.tier ~= 'C' then break end
+					if anchor_tier == 'D' and s.tier ~= 'D' then break end
+					picked[#picked + 1] = n
+					desired[n] = 'primary'
+					emergency_anchor[n] = true
+				end
+			end
+			if #picked > 0 then
+				log('emergency anchor enabled: tier=' .. tostring(anchor_tier) .. ' links=' .. table.concat(picked, ','))
+			elseif anchor_tier == 'D' and not cfg.emergency_allow_d then
+				log('emergency anchor skipped: all D but emergency_allow_d=0')
+			end
+		end
+	end
+
+	if cfg.allow_promote_c then
+		local p_links, p_sims = count_primary()
+		for _, iface in ipairs(ranked_c) do
+			if p_links >= cfg.min_primary_links and p_sims >= cfg.min_primary_sims then
+				break
+			end
+			if desired[iface] == 'backup' then
+				desired[iface] = 'primary'
+				p_links = p_links + 1
+				if iface:match('^sim') then p_sims = p_sims + 1 end
+				log('promote C link to primary for minimum guard: ' .. iface)
+			end
+		end
+	end
+
+	state.relative_bad = relative_bad
+	state.relative_restored = relative_restored
+	state.reference_for = reference_for
+	state.emergency_anchor = emergency_anchor
+	state.global_degraded = global_degraded
+
+	local actual_by_dev = get_actual_roles()
+
+	-- ── 探测异常宽限：全部已发现链路同时不可用时，先保持现有 endpoint ────────
+	local present_count, up_count = 0, 0
+	for iface, info in pairs(links) do
+		if info.present then
+			present_count = present_count + 1
+			local s = summaries[iface]
+			if s and not s.down and not forced[iface] then
+				up_count = up_count + 1
+			end
+		end
+	end
+	local all_down = (present_count > 0 and up_count == 0)
+	local hold_probe = false
+	if all_down then
+		if not state.all_down_since then
+			state.all_down_since = now
+			log('all managed links down, start probe grace timer')
+		end
+		if (now - state.all_down_since) < cfg.probe_grace then
+			hold_probe = true
+		end
+	else
+		state.all_down_since = nil
+	end
+	state.probe_grace = hold_probe
+	if hold_probe then
+		for iface, info in pairs(links) do
+			local dev = info.device
+			local actual = 'off'
+			if dev and actual_by_dev[dev] then actual = actual_by_dev[dev] end
+			desired[iface] = actual
+			state.pending[iface] = nil
+		end
+	end
+
+	local actual_primary_exists = false
+	for iface, info in pairs(links) do
+		local dev = info.device
+		if dev and desired[iface] == 'primary' and actual_by_dev[dev] == 'primary' then
+			actual_primary_exists = true
+			break
+		end
+	end
+
+	local new_status_links = {}
+
+	local names = {}
+	for iface in pairs(links) do names[#names + 1] = iface end
+	table.sort(names)
+
+	for _, iface in ipairs(names) do
+		local info = links[iface]
+		local s = summaries[iface] or { tier = 'D', state = 'missing', reason = 'no_data', down = true }
+		local dev = info.device
+		local actual = 'off'
+		if dev and actual_by_dev[dev] then
+			actual = actual_by_dev[dev]
+		end
+		local want = desired[iface] or 'off'
+		local in_prob = probation[iface] or false
+
+		if actual ~= want then
+			local changed = false
+			if forced[iface] and want == 'off' then
+				-- 链路事件/接口 down：立即移除 endpoint，不等降级滞回
+				changed = change_role_raw(iface, dev, 'off', 'link_down')
+				state.pending[iface] = nil
+			elseif (not hold_probe) and want == 'primary' and not actual_primary_exists then
+				-- 当前没有任何主用链路时快速恢复最佳主用，不等 promote_hold
+				changed = change_role_raw(iface, dev, 'primary',
+					initial_run and 'initial' or 'fast_recovery')
+				state.pending[iface] = nil
+			elseif in_prob then
+				if want == 'backup' and actual == 'off' then
+					-- 新上线链路先创建 backup endpoint；设备不存在/接口未 up 时跳过
+					if info.device and info.interface_up ~= false and sysfs_exists(info.device) then
+						changed = change_role_raw(iface, dev, 'backup', 'probation')
+					end
+				else
+					changed = change_role_raw(iface, dev, want, 'probation')
+				end
+				state.pending[iface] = nil
+			elseif initial_run then
+				changed = change_role_raw(iface, dev, want, 'initial')
+				state.pending[iface] = nil
+			else
+				local hold
+				if want == 'primary' then
+					hold = cfg.promote_hold
+				elseif want == 'off' and s.tier == 'D' then
+					hold = cfg.bad_demote_hold
+				else
+					hold = cfg.demote_hold
+				end
+				local pend = state.pending[iface]
+				if not pend or pend.want ~= want or pend.device ~= dev then
+					state.pending[iface] = { want = want, since = now, device = dev }
+				elseif (now - pend.since) >= hold then
+					changed = change_role_raw(iface, dev, want, 'hysteresis')
+					state.pending[iface] = nil
+				end
+			end
+			if changed then
+				actual = want
+				if want == 'primary' then
+					actual_primary_exists = true
+				end
+			end
+		else
+			state.pending[iface] = nil
+		end
+
+		local rel_bad = relative_bad[iface] and true or false
+		local rel_restored = relative_restored[iface] and true or false
+		local emerg = emergency_anchor[iface] and true or false
+		local ref_iface = reference_for[iface]
+		local reason_parts = {}
+		if s.reason and s.reason ~= '' then
+			reason_parts[#reason_parts + 1] = s.reason
+		end
+		if rel_bad then
+			reason_parts[#reason_parts + 1] = 'relative_bad'
+		end
+		if rel_restored then
+			reason_parts[#reason_parts + 1] = 'relative_restored'
+		end
+		if emerg then
+			reason_parts[#reason_parts + 1] = 'emergency_anchor'
+		end
+		if hold_probe then
+			reason_parts[#reason_parts + 1] = 'probe_grace'
+		end
+		if s.load_suspected then
+			reason_parts[#reason_parts + 1] = 'load_suspected'
+		end
+
+		new_status_links[iface] = {
+			name = iface,
+			device = dev or '',
+			present = info.present and true or false,
+			tier = s.tier or 'D',
+			state = s.state or '',
+			role = actual,
+			desired = want,
+			in_probation = in_prob,
+			rtt_ms = s.rtt_actual or s.rtt,
+			effective_rtt_ms = s.rtt,
+			jitter_ms = s.jitter,
+			loss_pct = s.loss,
+			mos = s.mos_actual or s.mos,
+			effective_mos = s.mos,
+			load_suspected = s.load_suspected == true,
+			base_rtt_ms = s.base_rtt,
+			queue_delay_ms = s.queue_delay,
+			tx_rate_mbps = s.tx_rate_mbps,
+			load_corr = s.load_corr,
+			reconnects = s.reconnects or 0,
+			relative_bad = rel_bad,
+			relative_restored = rel_restored,
+			reference_iface = ref_iface or cjson.null,
+			emergency_anchor = emerg,
+			reason = table.concat(reason_parts, ','),
+		}
+	end
+
+	local emergency_list = {}
+	for iface in pairs(emergency_anchor) do emergency_list[#emergency_list + 1] = iface end
+	table.sort(emergency_list)
+	if hold_probe then
+		state.last_message = '全部链路探测异常，探测宽限期内保持现有 endpoint'
+	elseif #emergency_list > 0 then
+		state.last_message = '全链路劣化，已启用应急保底: ' .. table.concat(emergency_list, ', ')
+	elseif global_degraded then
+		state.last_message = '全链路质量差，未找到健康主用链路'
+	else
+		state.last_message = '正在管理聚合链路 endpoint'
+	end
+
+	state.last_links = new_status_links
+	state.last_summaries = summaries
+	state.phase = 'managing'
+end
+
+local function build_status(cfg, phase, message)
+	local links = {}
+	if state.last_links then
+		local names = {}
+		for name in pairs(state.last_links) do names[#names + 1] = name end
+		table.sort(names)
+		for _, name in ipairs(names) do
+			local l = state.last_links[name]
+			links[#links + 1] = {
+				name = l.name,
+				device = l.device or '',
+				present = l.present and true or false,
+				tier = l.tier or 'D',
+				state = l.state or '',
+				role = l.role or 'off',
+				desired = l.desired or 'off',
+				in_probation = l.in_probation and true or false,
+				rtt_ms = l.rtt_ms or cjson.null,
+				effective_rtt_ms = l.effective_rtt_ms or cjson.null,
+				jitter_ms = l.jitter_ms or cjson.null,
+				loss_pct = l.loss_pct or cjson.null,
+				mos = l.mos or cjson.null,
+				effective_mos = l.effective_mos or cjson.null,
+				load_suspected = l.load_suspected and true or false,
+				base_rtt_ms = l.base_rtt_ms or cjson.null,
+				queue_delay_ms = l.queue_delay_ms or cjson.null,
+				tx_rate_mbps = l.tx_rate_mbps or cjson.null,
+				load_corr = l.load_corr or cjson.null,
+				reconnects = l.reconnects or 0,
+				relative_bad = l.relative_bad and true or false,
+				relative_restored = l.relative_restored and true or false,
+				reference_iface = l.reference_iface or cjson.null,
+				emergency_anchor = l.emergency_anchor and true or false,
+				reason = l.reason or '',
+			}
+		end
+	end
+	local emergency_list = {}
+	for iface in pairs(state.emergency_anchor or {}) do
+		emergency_list[#emergency_list + 1] = iface
+	end
+	table.sort(emergency_list)
+	local phase_name = phase or state.phase or 'idle'
+	local msg = message or ''
+	if phase_name == 'managing' and state.last_message and state.last_message ~= '' then
+		msg = state.last_message
+	end
+	local obj = {
+		updated = os.time(),
+		phase = phase_name,
+		message = msg,
+		mode = get_mode(),
+		enabled = cfg and cfg.enabled and true or false,
+		managing = state.managing and true or false,
+		change_count = state.change_count or 0,
+		global_degraded = state.global_degraded and true or false,
+		probe_grace = state.probe_grace and true or false,
+		emergency_anchor = emergency_list,
+		links = links,
+	}
+	ensure_dir()
+	write_atomic(STATUS_FILE, cjson.encode(obj))
+end
+
+local function consume_events()
+	if not file_exists(EVENTS_FILE) then
+		os.remove(TRIGGER_FILE)
+		return
+	end
+	local tmp = EVENTS_FILE .. '.processing'
+	os.remove(tmp)
+	if not os.rename(EVENTS_FILE, tmp) then
+		os.remove(TRIGGER_FILE)
+		return
+	end
+	local ev_cfg = load_config()
+	local f = io.open(tmp, 'r')
+	if f then
+		for line in f:lines() do
+			local ts, action, iface, dev = line:match('^(%d+)|([^|]*)|([^|]*)|(.*)$')
+			ts = tonumber(ts) or os.time()
+			action = trim(action)
+			iface = trim(iface)
+			dev = trim(dev)
+			if iface ~= '' and is_managed_iface(iface, ev_cfg) then
+				if dev ~= '' then
+					state.known_devices[iface] = dev
+				end
+				if action == 'up' then
+					state.forced_down[iface] = nil
+					state.force_off[iface] = nil
+					if state.managing then
+						state.added_at[iface] = ts
+						state.seen[iface] = true
+						state.pending[iface] = nil
+					end
+					log('hotplug up event: iface=' .. iface .. ' dev=' .. dev)
+				elseif action == 'down' then
+					state.forced_down[iface] = ts
+					state.force_off[iface] = ts
+					state.pending[iface] = nil
+					log('hotplug down event: iface=' .. iface .. ' dev=' .. dev)
+				end
+			end
+		end
+		f:close()
+	end
+	os.remove(tmp)
+	os.remove(TRIGGER_FILE)
+end
+
+local function wait_for_aggregate_ready()
+	local start = os.time()
+	while true do
+		local cfg = load_config()
+		if not cfg.enabled then
+			return nil
+		end
+		if not is_tcp_transport() then
+			return nil
+		end
+		if get_mode() ~= 'aggregate' then
+			return nil
+		end
+		local status = parse_status()
+		local fresh_usable = 0
+		if status then
+			for name, st in pairs(status) do
+				if is_managed_iface(name, cfg) then
+					local ts = tonum(st.ts)
+					local state_str = tostring(st.state or '')
+					if ts and (os.time() - ts) <= cfg.stale_after
+						and (state_str == 'up' or state_str == 'degraded') then
+						fresh_usable = fresh_usable + 1
+					end
+				end
+			end
+		end
+		-- 接管模式下 endpoint 可能由本服务从零创建，不要求已存在 endpoint；
+		-- 但至少要有一条 up/degraded 的新鲜链路，避免探测刚重启 state=down 时误清空主用
+		if fresh_usable > 0 then
+			return cfg
+		end
+		if (os.time() - start) >= 60 then
+			log('wait aggregate ready timeout')
+			return nil
+		end
+		sleep(1)
+	end
+end
+
+local function run()
+	ensure_dir()
+	while true do
+		consume_events()
+		local cfg = load_config()
+		local mode = get_mode()
+
+		if not cfg.enabled then
+			if state.managing or file_exists(SNAP_FILE) then
+				restore_snapshot('disabled')
+			end
+			reset_all_state()
+			build_status(cfg, 'disabled', '算法已关闭')
+			wait_sleep(5)
+		elseif not is_tcp_transport() then
+			if state.managing or file_exists(SNAP_FILE) then
+				restore_snapshot('transport not tcp')
+			end
+			reset_all_state()
+			build_status(cfg, 'idle', '仅 TCP 传输模式启用链路排除')
+			wait_sleep(math.min(cfg.interval, 5))
+		elseif mode ~= 'aggregate' then
+			if state.managing or file_exists(SNAP_FILE) then
+				discard_snapshot('leave aggregate mode')
+			end
+			reset_all_state()
+			build_status(cfg, 'idle', '非聚合模式，不调整 endpoint')
+			wait_sleep(math.min(cfg.interval, 5))
+		else
+			if not state.managing then
+				local ready_cfg = wait_for_aggregate_ready()
+				if not ready_cfg then
+					local c2 = load_config()
+					if c2.enabled and get_mode() == 'aggregate' then
+						build_status(c2, 'waiting', '等待聚合模式与 tcp-probe 状态')
+					elseif not c2.enabled then
+						build_status(c2, 'disabled', '算法已关闭')
+					else
+						build_status(c2, 'idle', '非聚合模式，不调整 endpoint')
+					end
+					wait_sleep(2)
+				else
+					local status = parse_status() or {}
+					prepare_management(ready_cfg, status, os.time())
+				end
+			else
+				local status = parse_status()
+				local now = os.time()
+				if not status or next(status) == nil or count_fresh(status, cfg, now) == 0 then
+					build_status(cfg, 'waiting', 'tcp-probe 状态不可用，保持现有 endpoint 不变')
+					wait_sleep(cfg.interval)
+				else
+					apply_cycle(cfg, status, now)
+					build_status(cfg, 'managing', '正在管理聚合链路 endpoint')
+					wait_sleep(cfg.interval)
+				end
+			end
+		end
+	end
+end
+
+local function restore_cli()
+	ensure_dir()
+	local cfg = load_config()
+	restore_snapshot('service stop')
+	reset_all_state()
+	build_status(cfg, 'stopped', '服务已停止，已按快照恢复 endpoint')
+end
+
+local cmd = arg[1] or 'run'
+if cmd == 'run' then
+	run()
+elseif cmd == 'restore' then
+	restore_cli()
+elseif cmd == 'notify' then
+	-- 记录热插拔事件并唤醒 daemon：notify up|down|sync [iface] [device]
+	ensure_dir()
+	local action = arg[2] or 'sync'
+	local iface = arg[3] or ''
+	local dev = arg[4] or ''
+	local f = io.open(EVENTS_FILE, 'a')
+	if f then
+		f:write(string.format('%d|%s|%s|%s\n', os.time(), action, iface, dev))
+		f:close()
+	end
+	local tf = io.open(TRIGGER_FILE, 'w')
+	if tf then
+		tf:write('1\n')
+		tf:close()
+	end
+else
+	io.stderr:write('usage: mptcp-endpoint {run|restore|notify <up|down|sync> [iface] [device]}\n')
+	os.exit(1)
+end

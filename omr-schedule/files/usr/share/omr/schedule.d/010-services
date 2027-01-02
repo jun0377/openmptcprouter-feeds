@@ -2,6 +2,8 @@
 
 # 此脚本检查各服务状态并执行相应操作
 
+[ -f /usr/lib/mptcp-endpoint/helper.sh ] && . /usr/lib/mptcp-endpoint/helper.sh
+
 # 统一日志输出(tag 与其它 OMR 脚本保持一致)
 sched_log() {
 	logger -t "OMR" "<omr-schedule> $*"
@@ -162,8 +164,8 @@ multipath_fix() {
 		sched_log "/etc/init.d/mptcp reload $interface >/dev/null 2>&1"
 	}
 }
-# 如果全局启用了多路径，执行修复
-if [ "$(uci -q get network.globals.multipath)" = "enable" ]; then
+# 如果全局启用了多路径且未被 mptcp-endpoint 接管，执行修复
+if [ "$(uci -q get network.globals.multipath)" = "enable" ] && ! (command -v mptcp_endpoint_takeover_active >/dev/null 2>&1 && mptcp_endpoint_takeover_active); then
 	config_foreach multipath_fix interface
 fi
 # 如果系统日志中出现 "Ring expansion failed" 错误，尝试通过移除并重新扫描 PCI 设备来修复

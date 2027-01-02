@@ -2,10 +2,14 @@
 
 # 此脚本检查接口上的 MPTCP 状态是否正确
 
+[ -f /usr/lib/mptcp-endpoint/helper.sh ] && . /usr/lib/mptcp-endpoint/helper.sh
+
 # ── VPN 接口特殊处理 ──────────────────────────────────────────────────────────
 # omrvpn 和 omr6in4 是 VPN/隧道接口，不参与 MPTCP 多路径，强制关闭其 multipath 功能
-[ "$OMR_TRACKER_INTERFACE" = "omrvpn" ] && multipath "$OMR_TRACKER_DEVICE" off >/dev/null 2>&1
-[ "$OMR_TRACKER_INTERFACE" = "omr6in4" ] && multipath "$OMR_TRACKER_DEVICE" off >/dev/null 2>&1
+if ! (command -v mptcp_endpoint_takeover_active >/dev/null 2>&1 && mptcp_endpoint_takeover_active); then
+	[ "$OMR_TRACKER_INTERFACE" = "omrvpn" ] && multipath "$OMR_TRACKER_DEVICE" off >/dev/null 2>&1
+	[ "$OMR_TRACKER_INTERFACE" = "omr6in4" ] && multipath "$OMR_TRACKER_DEVICE" off >/dev/null 2>&1
+fi
 
 # ── MPTCP 路由完整性检查 ──────────────────────────────────────────────────────
 # 仅对非 VPN 的普通接口执行，且接口名和设备名均不为空

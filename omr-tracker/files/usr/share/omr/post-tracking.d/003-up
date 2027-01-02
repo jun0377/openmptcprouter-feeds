@@ -8,6 +8,7 @@
 SETROUTE=false
 
 . /usr/share/omr/lib/common-post-tracking.sh
+[ -f /usr/lib/mptcp-endpoint/helper.sh ] && . /usr/lib/mptcp-endpoint/helper.sh
 
 # 取隧道(VPN)接口实际对应的设备名: openvpn 是 tun0, mqvpn 由 mqvpn.interface.tun_name 决定(默认 mqvpn0), selfvpn 由 selfvpn.selfvpn.interface 决定(默认 stun)
 _omrvpn_device() {
@@ -198,6 +199,9 @@ if [ "$OMR_TRACKER_PREV_STATUS" != "" ] && [ "$OMR_TRACKER_PREV_STATUS" != "$OMR
 	_log "$OMR_TRACKER_INTERFACE ($OMR_TRACKER_DEVICE) switched up"
 	# 调用 hotplug 事件，通知接口启用
 	env -i ACTION="connecting" INTERFACE="$OMR_TRACKER_INTERFACE" DEVICE="$OMR_TRACKER_DEVICE" /sbin/hotplug-call iface
+	if command -v mptcp_endpoint_takeover_active >/dev/null 2>&1 && mptcp_endpoint_takeover_active; then
+		/usr/sbin/mptcp-endpoint notify up "$OMR_TRACKER_INTERFACE" "$OMR_TRACKER_DEVICE" >/dev/null 2>&1
+	fi
 fi
 
 # 如果接口状态不是 up，设置为 up 并刷新 DNS
@@ -457,9 +461,14 @@ if [ "$(sysctl -qen net.mptcp.mptcp_enabled | tr -d '\n')" = "1" ] || [ "$(sysct
 			uci -q set openmptcprouter.$OMR_TRACKER_INTERFACE.local_ipv6="$OMR_TRACKER_DEVICE_IP6"
 		# 如果多路径状态不匹配
 		elif [ "$multipath_status" != "$multipath_config" ]; then
-			_log "Multipath $OMR_TRACKER_DEVICE ($OMR_TRACKER_INTERFACE) switched to $multipath_config (from $multipath_status)"
-			# 切换多路径状态
-			multipath "$OMR_TRACKER_DEVICE" "$multipath_config"
+			if command -v mptcp_endpoint_takeover_active >/dev/null 2>&1 && mptcp_endpoint_takeover_active; then
+				# aggregate + TCP + 排除差链路开启：endpoint 由 mptcp-endpoint 管理，不再按静态配置强行改回
+				/usr/sbin/mptcp-endpoint notify sync >/dev/null 2>&1
+			else
+				_log "Multipath $OMR_TRACKER_DEVICE ($OMR_TRACKER_INTERFACE) switched to $multipath_config (from $multipath_status)"
+				# 切换多路径状态
+				multipath "$OMR_TRACKER_DEVICE" "$multipath_config"
+			fi
 		fi
 	}
 fi

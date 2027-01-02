@@ -9,6 +9,13 @@ USE_PROCD=1
 . /usr/lib/unbound/iptools.sh
 . /lib/functions/network.sh
 
+[ -f /usr/lib/mptcp-endpoint/helper.sh ] && . /usr/lib/mptcp-endpoint/helper.sh
+
+# 是否处于 aggregate + TCP + 排除差链路开启状态，由 mptcp-endpoint 接管 endpoint
+mptcp_endpoint_takeover() {
+	command -v mptcp_endpoint_takeover_active >/dev/null 2>&1 && mptcp_endpoint_takeover_active
+}
+
 # 策略路由表号偏移: 普通 WAN 使用 metric+偏移(>60), 与 mwan3 管理的 1~60 表解耦,
 # 避免 mwan3 停止时把所有 <=60 的表一起 flush, 误删本项目的 WAN 路由
 OMR_TABLE_OFFSET=100
@@ -609,8 +616,11 @@ interface_multipath_settings() {
 	fi
 
 	# --- 应用多路径设置 ---
+	# aggregate + TCP + 排除差链路开启时，endpoint 统一由 mptcp-endpoint 管理
+	if mptcp_endpoint_takeover; then
+		[ -x /usr/sbin/mptcp-endpoint ] && /usr/sbin/mptcp-endpoint notify sync >/dev/null 2>&1
 	# 如果全局设置强制启用 multipath，并且接口有 IP 地址，根据接口的 mode (master, on, off, backup) 调用 multipath 命令
-	if [ "$(uci -q get openmptcprouter.settings.force_multipath)" != "0" ] && [ -n "$(ip a show dev $iface | grep inet)" ]; then
+	elif [ "$(uci -q get openmptcprouter.settings.force_multipath)" != "0" ] && [ -n "$(ip a show dev $iface | grep inet)" ]; then
 		if ([ "$mode" = "master" ] || [ "$mode" = "on" ]) && [ -z "$(multipath $iface | grep default)" ]; then
 			logger -t "MPTCP" "Set $iface to $mode from $(multipath $iface)"
 			multipath "$iface" "on"
@@ -638,6 +648,10 @@ load_interfaces() {
 
 # 清理和禁用那些不再需要 MPTCP 的网络接口上的多路径功能
 set_multipath() {
+	# 接管期间由 mptcp-endpoint 负责 endpoint 的新增/降级/清理
+	if mptcp_endpoint_takeover; then
+		return 0
+	fi
 	# ls -1 /sys/class/net/ 会列出所有网络接口的名称，如 eth0, wlan0, lo 等
 	ls -1 /sys/class/net/ | while read iface; do
 		exist=0

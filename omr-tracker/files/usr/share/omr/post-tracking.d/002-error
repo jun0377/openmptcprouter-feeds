@@ -2,6 +2,8 @@
 
 # 此脚本在接口被检测为 down 时执行相应的处理操作
 
+[ -f /usr/lib/mptcp-endpoint/helper.sh ] && . /usr/lib/mptcp-endpoint/helper.sh
+
 # 获取接口当前的逻辑 up 状态（true/false），用于后续判断接口是否真正在线
 interface_up=$(ifstatus "$OMR_TRACKER_INTERFACE" 2>/dev/null | jsonfilter -q -e '@["up"]')
 # 加载公共函数库（包含 set_route/del_server_route/dns_flush 等辅助函数）
@@ -56,8 +58,12 @@ if [ "$OMR_TRACKER_STATUS" = "ERROR" ] || { [ "$OMR_TRACKER_INTERFACE" != "omrvp
 			logger -t "OMR" "<omr-tracker ${OMR_TRACKER_INTERFACE} ${OMR_TRACKER_DEVICE}> env -i ACTION=disconnecting INTERFACE=$OMR_TRACKER_INTERFACE DEVICE=$OMR_TRACKER_DEVICE /sbin/hotplug-call iface"
 		fi
 
-		# 将设备从 MPTCP 多路径中移除
-		multipath "$OMR_TRACKER_DEVICE" off > /dev/null 2>&1
+		# 将设备从 MPTCP 多路径中移除；接管期间交给 mptcp-endpoint
+		if command -v mptcp_endpoint_takeover_active >/dev/null 2>&1 && mptcp_endpoint_takeover_active; then
+			/usr/sbin/mptcp-endpoint notify down "$OMR_TRACKER_INTERFACE" "$OMR_TRACKER_DEVICE" >/dev/null 2>&1
+		else
+			multipath "$OMR_TRACKER_DEVICE" off > /dev/null 2>&1
+		fi
 
 		# OpenVPN over MPTCP 场景：更新 OpenVPN 本地绑定 IP 并重启对应实例
 		if [ -n "$OMR_TRACKER_INTERFACE" ] && [ "$(uci -q get openmptcprouter.$OMR_TRACKER_INTERFACE.vpn)" = "1" ] && [ "$(uci -q get openmptcprouter.settings.mptcpovervpn)" = "openvpn" ]; then

@@ -1,0 +1,109 @@
+# 聚合模式 MPTCP endpoint 链路健康管理配置
+# 仅在 global.global.mode=aggregate 时工作，不负责模式切换和 mwan3 权重
+
+config mptcp-endpoint 'settings'
+	# 是否启用本算法（对应网页聚合模式->TCP 下的“排除差链路”开关）：
+	# 1=启用并由本服务接管 endpoint，0=关闭并恢复进入聚合模式前的快照
+	option enabled '1'
+	# 决策周期（秒）
+	option interval '5'
+	# 指标滑动统计窗口（秒）
+	option window '30'
+	# tcp-probe 状态超过该秒数未更新视为过期
+	option stale_after '10'
+	# 新增链路试用期（秒）：期间固定为 backup，不参与主用
+	option probation '180'
+	# 升级到 primary 的连续满足时间（秒）
+	option promote_hold '60'
+	# C 级降级为 backup 的连续异常时间（秒）
+	option demote_hold '30'
+	# D 级降级为 off 的连续异常时间（秒）
+	option bad_demote_hold '10'
+	# 目标至少保留主用链路数量（仅在存在足够可用链路或允许 C 级补位时生效）
+	option min_primary_links '2'
+	# 目标至少保留主用 SIM 数量
+	option min_primary_sims '2'
+	# 是否允许把 C 级链路提升为 primary 以满足最小数量，默认 0 不允许
+	option allow_promote_c '0'
+
+	# A 级（健康主用）阈值：滑动窗口平均值
+	option good_loss '2'
+	option good_rtt '100'
+	option good_jitter '60'
+	option good_mos '2.5'
+
+	# B 级（可用主用）阈值
+	option ok_loss '4'
+	option ok_rtt '200'
+	option ok_jitter '120'
+	option ok_mos '2.0'
+
+	# C 级（仅 backup）上限阈值，超过即 D 级淘汰
+	option backup_loss '10'
+	option backup_rtt '400'
+	option backup_jitter '200'
+	option backup_mos '1.5'
+
+	# 窗口内网络原因重连达到该次数直接判 D 级
+	option reconnect_bad_count '2'
+
+	# ── 相对基准判定（仅作用于 A/B 级主用候选，仅使用共有指标）─────────────
+	# 是否启用相对基准：在绝对阈值及格的前提下，排除相对本地正常链路明显落后的链路
+	option relative_eval '1'
+	# 参考范围：kind=按接口前缀分组（sim*/wan* 各自比较），global=全部链路共用一个基准
+	option relative_scope 'kind'
+	# 相对落后判定：以下任一条件超过即从 primary 降为 backup
+	option relative_rtt_ratio '1.8'
+	option relative_rtt_margin '40'
+	option relative_loss_margin '3'
+	option relative_jitter_ratio '2.0'
+	option relative_jitter_margin '25'
+	option relative_penalty_margin '15'
+	# 三项相对阈值不低于绝对 A 级门槛，避免正常 A 级链路被更快的链路误降级
+	option relative_use_good_floor '1'
+	# 相对降级后的恢复滞回：已降级链路需要回到更严格的阈值内才恢复，避免边界抖动
+	option relative_release_hysteresis '1'
+	# 相对降级后仍至少保留 min_primary_links / min_primary_sims（优先用 A/B 链路补回）
+	option relative_guard '1'
+	# 参考链路滞回：同等级链路 penalty 与最佳差距不超过该值时，保持原参考链路
+	option reference_sticky '6'
+	option reference_switch_margin '15'
+
+	# ── 全链路劣化应急保底（绝对阈值与相对基准都找不到主用时）──────────────
+	# 是否启用阶梯式应急保底
+	option emergency_anchor '1'
+	# 最佳链路为 C 级时，最多保留几条质量最好的 C 级链路作为应急主用
+	option emergency_c_count '2'
+	# 全部链路为 D 级时，是否保留最佳链路作为逃生链路
+	option emergency_allow_d '1'
+	# 全 D 级时最多保留几条逃生链路
+	option emergency_d_count '1'
+	# 应急锚点滞回：旧锚点仍可用且与最佳 penalty 差距不超过该值时保持，减少锚点抖动
+	option anchor_sticky '10'
+
+	# 全部链路同时探测异常（如 tcp-probe 重启、统一上游故障）时保持现有 endpoint 的宽限期（秒）
+	option probe_grace '20'
+
+	# ── 业务负载导致的 RTT 升高识别（仅使用共有指标：RTT + 设备 tx_bytes 速率）──
+	# 开启后：若 RTT 升高与链路发送速率相关、基线 RTT 未上移、且无丢包/抖动/重连证据，
+	# 则视为业务占用导致的排队延迟，使用基线 RTT 参与分级/相对比较，避免误降级忙碌链路
+	option load_aware '1'
+	# 计算 RTT 与发送速率相关性、发送速率峰值的滑动窗口（秒）
+	option load_window '60'
+	# 维护链路基线 RTT（窗口内最小 RTT）的长期窗口（秒）
+	option load_base_window '600'
+	# 计算相关系数所需的最少样本数
+	option load_min_samples '4'
+	# RTT 高于基线至少多少毫秒才考虑业务负载归因
+	option load_min_queue_delay '30'
+	# 业务活跃判定：当前设备 tx 速率下限（kbps，用于排除空闲探测流量）
+	option load_min_tx_kbps '500'
+	# 业务活跃判定：当前 tx 速率相对窗口峰值的比例下限
+	option load_tx_peak_ratio '0.4'
+	# RTT 与 tx 速率正相关的最低相关系数
+	option load_corr_min '0.5'
+	# 排队延迟超过该值（ms）时不再归因于普通业务负载，按环境劣化处理
+	option load_max_queue_delay '250'
+
+	# 指定管理接口，空格分隔；留空自动管理 sim*/wan* 且 MPTCP 非 off 的接口
+	option managed_interfaces ''

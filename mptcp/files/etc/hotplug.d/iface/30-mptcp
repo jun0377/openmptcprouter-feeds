@@ -10,6 +10,12 @@
 
 /etc/init.d/mptcp enabled || exit 0
 
+[ -f /usr/lib/mptcp-endpoint/helper.sh ] && . /usr/lib/mptcp-endpoint/helper.sh
+
+mptcp_endpoint_takeover() {
+	command -v mptcp_endpoint_takeover_active >/dev/null 2>&1 && mptcp_endpoint_takeover_active
+}
+
 
 # 接口 down 时 netifd 可能不再携带 DEVICE(no_device=1 类协议, 如 sim 的 ncm: teardown 时
 # 已把设备交还 netifd), 此时需按接口名反查物理网口, 否则 multipath 会静默失败, MPTCP 路径残留
@@ -39,10 +45,16 @@ resolve_device() {
 if [ "$ACTION" = ifup -o "$ACTION" = ifupdate -o "$ACTION" = iflink  -o "$ACTION" = link-up ] && [ -z "$(echo $DEVICE | grep oip | grep gre)" ] && [ -n "$(uci -q get network.$INTERFACE.multipath)" ] && [ "$(uci -q get network.$INTERFACE.multipath)" != "off" ]; then
 	logger -t "mptcp" "Reloading mptcp config due to $ACTION of $INTERFACE ($DEVICE)"
 	/etc/init.d/mptcp reload "$DEVICE" >/dev/null || exit 0
+	if mptcp_endpoint_takeover; then
+		[ -z "$DEVICE" ] && DEVICE=$(resolve_device "$INTERFACE")
+		/usr/sbin/mptcp-endpoint notify up "$INTERFACE" "$DEVICE" >/dev/null 2>&1
+	fi
 elif [ "$ACTION" = ifdown -o "$ACTION" = link-down ]; then
 	# down 事件里 DEVICE 可能为空, 按接口名兜底解析出物理网口
 	[ -z "$DEVICE" ] && DEVICE=$(resolve_device "$INTERFACE")
-	if [ -n "$DEVICE" ]; then
+	if mptcp_endpoint_takeover; then
+		/usr/sbin/mptcp-endpoint notify down "$INTERFACE" "$DEVICE" >/dev/null 2>&1
+	elif [ -n "$DEVICE" ]; then
 		multipath $DEVICE off >/dev/null 2>&1 || logger -t "mptcp" "multipath $DEVICE off failed ($ACTION of $INTERFACE)"
 	else
 		logger -t "mptcp" "can not resolve device of $INTERFACE on $ACTION, MPTCP path may remain"
